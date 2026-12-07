@@ -1,0 +1,18 @@
+{
+  "accounts": [
+    {
+      "id": "acc1",
+      "username": "账号1",
+      "password": "密码1",
+      "cookie_file": "data/cookies/vip_cookies.json",
+      "enabled": true
+    },
+    {
+      "id": "acc2",
+      "username": "账号2",
+      "password": "密码2",
+      "cookie_file": "data/cookies/vip_cookies_acc2.json",
+      "enabled": true
+    }
+  ]
+}

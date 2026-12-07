@@ -1,0 +1,8 @@
+requests>=2.31
+pymongo>=4.6
+playwright>=1.40
+pillow>=10
+redis>=5
+ddddocr==1.6.1
+numpy==1.26.4
+onnxruntime==1.17.3

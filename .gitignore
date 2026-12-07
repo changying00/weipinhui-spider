@@ -1,0 +1,23 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# 本地敏感配置与运行数据（不要提交）
+config/vip_accounts.json
+config/vip_account_state.json
+data/
+logs/
+run/
+*.pid
+.env
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
