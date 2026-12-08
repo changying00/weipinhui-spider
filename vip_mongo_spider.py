@@ -235,6 +235,13 @@ MAX_REQUEST_INTERVAL = float(os.getenv("VIP_MAX_REQUEST_INTERVAL", "15.0"))
 LONG_PAUSE_PROB = float(os.getenv("VIP_LONG_PAUSE_PROB", "0.08"))
 LONG_PAUSE_MIN = float(os.getenv("VIP_LONG_PAUSE_MIN", "25"))
 LONG_PAUSE_MAX = float(os.getenv("VIP_LONG_PAUSE_MAX", "75"))
+# 页内/页间/品牌间的固定停顿（与 pace_request 的请求间隔分开）
+CHUNK_SLEEP_MIN = float(os.getenv("VIP_CHUNK_SLEEP_MIN", "1.0"))
+CHUNK_SLEEP_MAX = float(os.getenv("VIP_CHUNK_SLEEP_MAX", "2.0"))
+PAGE_SLEEP_MIN = float(os.getenv("VIP_PAGE_SLEEP_MIN", "0.8"))
+PAGE_SLEEP_MAX = float(os.getenv("VIP_PAGE_SLEEP_MAX", "1.5"))
+BRAND_SLEEP_MIN = float(os.getenv("VIP_BRAND_SLEEP_MIN", "0.5"))
+BRAND_SLEEP_MAX = float(os.getenv("VIP_BRAND_SLEEP_MAX", "1.0"))
 RESUME_CRAWL = os.getenv("VIP_RESUME", "1").strip().lower() not in (
     "0",
     "false",
@@ -271,6 +278,7 @@ LAST_SUCCESS_AT = {}
 SINGLE_INSTANCE_LOCK = None
 HTTP_CLIENT = None
 LOGIN_RESULTS = {}
+LOGIN_DEFERRED = set()
 PERSIST_COOKIE_COUNTER = 0
 COOKIE_DIRTY = False
 LAST_LOGIN_ATTEMPT_AT = 0.0
@@ -1325,6 +1333,7 @@ def login_account(account, reason, force=False):
             account_id,
             LOGIN_DAILY_LIMIT,
         )
+        LOGIN_DEFERRED.add(account_id)
         return False
 
     if not force and not global_login_gap_ok():
@@ -1332,6 +1341,7 @@ def login_account(account, reason, force=False):
             "距离上次任意账号登录不足 %s 秒，暂不连续登录第二个账号",
             LOGIN_GLOBAL_GAP_SECONDS,
         )
+        LOGIN_DEFERRED.add(account_id)
         return False
 
     now = time.time()
@@ -1342,8 +1352,10 @@ def login_account(account, reason, force=False):
             account_id,
             LOGIN_COOLDOWN,
         )
+        LOGIN_DEFERRED.add(account_id)
         return False
     LOGIN_ATTEMPTS[account_id] = now
+    LOGIN_DEFERRED.discard(account_id)
     record_login_attempt(account_id)
 
     set_active_account(account_id)
@@ -1431,6 +1443,17 @@ def login_account(account, reason, force=False):
         exit_code,
         message,
     )
+
+    if status in ("profile_locked", "config_error"):
+        # 登录根本没有执行（另一个进程占用 profile / 配置问题），不能按账号失败处理
+        logger.error(
+            "账号 %s 登录未执行（%s）：%s；不记入账号失败，稍后重试",
+            account_id,
+            status,
+            message,
+        )
+        LOGIN_DEFERRED.add(account_id)
+        return False
 
     if status == "ok":
         if not load_cookies_from_file(min_saved_at=login_started_at):
@@ -1604,6 +1627,14 @@ def startup_ensure_data_access():
             continue
 
         if not login_account(account, "启动验证需要刷新 cookies"):
+            if account_id in LOGIN_DEFERRED:
+                LOGIN_DEFERRED.discard(account_id)
+                logger.warning(
+                    "账号 %s 本次登录被延后（今日次数/全局间隔/其他登录进程占用），"
+                    "不按账号失败处理；请稍后再运行，或先完成手动登录",
+                    account_id,
+                )
+                continue
             login_kind = get_account_state(account_id).get("block_kind")
             logger.warning("账号 %s 自动登录失败（%s）", account_id, login_kind)
             block_account(
@@ -2693,7 +2724,7 @@ def get_products(id_chunks, category, brand_id, brand_name):
                     f"{doc['title']}，{doc['price']}"
                 )
 
-        time.sleep(random.uniform(1.0, 2.0))
+        time.sleep(random.uniform(CHUNK_SLEEP_MIN, max(CHUNK_SLEEP_MIN, CHUNK_SLEEP_MAX)))
 
     return total_saved
 
@@ -2792,7 +2823,7 @@ def all_goods(
             (page_index + 1) * PAGE_SIZE,
             "running",
         )
-        time.sleep(random.uniform(0.8, 1.5))
+        time.sleep(random.uniform(PAGE_SLEEP_MIN, max(PAGE_SLEEP_MIN, PAGE_SLEEP_MAX)))
 
     save_crawl_progress(
         category,
@@ -2886,7 +2917,7 @@ def all_brand_content(category):
                         )
                         STATS["skipped_brands"] += 1
                         STATS["brands"] += 1
-                        time.sleep(random.uniform(0.5, 1.0))
+                        time.sleep(random.uniform(BRAND_SLEEP_MIN, max(BRAND_SLEEP_MIN, BRAND_SLEEP_MAX)))
                         continue
 
                 all_goods(
@@ -2905,7 +2936,7 @@ def all_brand_content(category):
             STATS["errors"] += 1
             logger.exception("品牌抓取失败：%s（%s）", brand_name, brand_id)
 
-        time.sleep(random.uniform(0.5, 1.0))
+        time.sleep(random.uniform(BRAND_SLEEP_MIN, max(BRAND_SLEEP_MIN, BRAND_SLEEP_MAX)))
 
 
 def thread_type_data():
@@ -2996,7 +3027,7 @@ def thread_products_all_data():
         except Exception:
             STATS["errors"] += 1
             logger.exception("分类抓取失败：%s", category_path)
-        time.sleep(random.uniform(0.5, 1.0))
+        time.sleep(random.uniform(BRAND_SLEEP_MIN, max(BRAND_SLEEP_MIN, BRAND_SLEEP_MAX)))
 
     logger.info(
         "抓取结束：分类 %s，品牌 %s，商品 %s，重登 %s，换号 %s（定时轮换 %s），"

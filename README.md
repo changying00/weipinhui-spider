@@ -201,6 +201,9 @@ $env:CHAOJIYING_SOFT_ID="你的软件ID"    # 超级鹰后台生成
 | `VIP_MIN_REQUEST_INTERVAL` / `VIP_MAX_REQUEST_INTERVAL` | `5` / `15` | 请求间隔（对数正态，秒） |
 | `VIP_LONG_PAUSE_PROB` | `0.08` | 长停顿概率 |
 | `VIP_LONG_PAUSE_MIN` / `VIP_LONG_PAUSE_MAX` | `25` / `75` | 长停顿范围（秒） |
+| `VIP_CHUNK_SLEEP_MIN` / `VIP_CHUNK_SLEEP_MAX` | `1.0` / `2.0` | 页内每批商品请求之间的停顿（秒） |
+| `VIP_PAGE_SLEEP_MIN` / `VIP_PAGE_SLEEP_MAX` | `0.8` / `1.5` | 每页完成后的停顿（秒） |
+| `VIP_BRAND_SLEEP_MIN` / `VIP_BRAND_SLEEP_MAX` | `0.5` / `1.0` | 品牌/分类之间的停顿（秒） |
 | `VIP_TFS_PUNISH_BLOCK_SECONDS` | `86400` | TFS 风控本地冷却（默认 24 小时，且不会自动解除） |
 | `VIP_AUTO_UNBLOCK_TFS` | `0` | 是否允许 TFS 冷却到期自动解封（不建议） |
 | `VIP_TFS_AUTO_RECOVER` | `0` | 是否恢复旧的“TFS 后换号/重登”逻辑（不建议） |
@@ -229,6 +232,7 @@ $env:CHAOJIYING_SOFT_ID="你的软件ID"    # 超级鹰后台生成
 | `VIP_PROXY_MODE` | `account` | `account` 使用账号代理；`off` 关闭 |
 | `VIP_HTTP_BACKEND` | `curl_cffi` | `curl_cffi` / `requests` |
 | `VIP_IMPERSONATE` | `chrome` | curl_cffi 模拟目标 |
+| `VIP_TRUST_ENV_PROXY` | `0` | 是否使用 shell 的 `HTTP_PROXY/HTTPS_PROXY`；默认关闭，避免浏览器直连而请求层走代理导致出口 IP 不一致 |
 | `VIP_USERNAME` / `VIP_PASSWORD` / `VIP_ACCOUNT_ID` | 空 | 由主程序调用登录脚本时传入，一般无需手动设置 |
 | `CHAOJIYING_USER` / `CHAOJIYING_PASSWORD` / `CHAOJIYING_SOFT_ID` | 空 | 超级鹰账号（点选验证码） |
 | `MONGO_URI` / `MONGO_DB` | 见上文 | MongoDB 连接 |

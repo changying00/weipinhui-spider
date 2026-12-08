@@ -412,6 +412,23 @@ async def _outcome_from_probe(
             extra={"browser_meta": browser_meta or {}},
         )
 
+    # 探针失败不等于登录失败：fetch 可能被 CORS 拦截、接口页可能被重定向。
+    # 只要已经拿到强登录态，就按登录成功处理，由主程序的 verify_data_access
+    # 用 curl_cffi 再验证一次；真正的 TFS 会在那里被硬停。
+    if status == "error" and _has_strong_auth(cookies):
+        logger.warning(
+            "业务探针不可用（%s），但已拿到强登录态；登录按成功处理，"
+            "交由主程序再次验证",
+            probe,
+        )
+        return LoginOutcome(
+            "ok",
+            f"{reason}；业务探针不可用，交由主程序验证",
+            probe=probe,
+            page_url=page_url,
+            extra={"browser_meta": browser_meta or {}},
+        )
+
     if status in ("tfs_punish", "tfs_captcha", "tfs_verify"):
         logger.error("登录后业务接口仍被风控：%s（probe=%s）", reason, probe)
         return LoginOutcome(status, reason, probe=probe, page_url=page_url)
@@ -688,6 +705,49 @@ async def handle_click_captcha(page, context):
 # ---------------------------------------------------------------------------
 # 登录主流程
 # ---------------------------------------------------------------------------
+# 手动登录阶段只把这些当“硬终止”；短信/身份核验/滑动/点选都交给用户完成。
+HARD_PUNISH_TEXT = (
+    "Forbidden by TFS",
+    "Captcha by TFS",
+    "VERIFY by TFS",
+    "访问受限",
+    "操作过于频繁",
+    "账号存在风险",
+    "账号异常",
+    "限制登录",
+    "账号被冻结",
+    "存在安全风险",
+)
+
+
+async def _wait_manual_success(page, context, timeout_ms: int) -> str:
+    """等待用户在浏览器里完成登录/短信/身份核验。
+
+    与自动登录的 wait_for_login 不同：这里**不会**因为出现短信/核验弹窗就退出，
+    否则用户刚准备操作就被脚本判失败。
+    """
+    deadline = time.time() + timeout_ms / 1000.0
+    while time.time() < deadline:
+        try:
+            text = await page.evaluate(
+                "() => document.body ? document.body.innerText.slice(0, 20000) : ''"
+            )
+        except Exception:
+            text = ""
+        if any(keyword in text for keyword in HARD_PUNISH_TEXT):
+            return "tfs_punish"
+
+        try:
+            if "passport.vip.com" not in page.url:
+                cookies = await context.cookies()
+                if _has_strong_auth(cookies):
+                    return "ok"
+        except Exception:
+            pass
+        await asyncio.sleep(1.0)
+    return "timeout"
+
+
 async def _manual_flow(
     page,
     context,
@@ -718,13 +778,13 @@ async def _manual_flow(
     )
     logger.warning("=" * 70)
 
-    state = await vip_stealth.wait_for_login(
+    state = await _wait_manual_success(
         page,
         context,
-        timeout_ms=MANUAL_LOGIN_TIMEOUT * 1000,
+        MANUAL_LOGIN_TIMEOUT * 1000,
     )
-    if state in ("tfs_punish", "tfs_verify", "sms_required"):
-        return LoginOutcome(state, f"人工登录阶段仍被风控：{state}")
+    if state == "tfs_punish":
+        return LoginOutcome(state, "人工登录阶段仍被 TFS 硬风控")
     if state != "ok":
         return LoginOutcome("needs_manual", "等待人工登录超时")
 

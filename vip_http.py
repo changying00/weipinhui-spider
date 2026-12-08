@@ -163,6 +163,14 @@ class HTTPClient:
         self.backend = (backend or os.getenv("VIP_HTTP_BACKEND", "curl_cffi")).strip().lower()
         self.impersonate = (impersonate or os.getenv("VIP_IMPERSONATE", "chrome")).strip() or "chrome"
         self.proxy = proxy_url(self.account)
+        # 默认不吃 shell 里的 HTTP_PROXY/HTTPS_PROXY：
+        # 浏览器没有配代理时是直连，请求层却走环境代理会造成出口 IP 不一致。
+        # 需要走环境代理时显式设 VIP_TRUST_ENV_PROXY=1。
+        self.trust_env = os.getenv("VIP_TRUST_ENV_PROXY", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         self.session = None
         self._init_session()
 
@@ -171,10 +179,14 @@ class HTTPClient:
             try:
                 from curl_cffi import requests as curl_requests
 
-                self.session = curl_requests.Session(impersonate=self.impersonate)
+                self.session = curl_requests.Session(
+                    impersonate=self.impersonate,
+                    trust_env=self.trust_env,
+                )
                 logger.info(
-                    "HTTP 后端：curl_cffi（impersonate=%s）%s",
+                    "HTTP 后端：curl_cffi（impersonate=%s，trust_env=%s）%s",
                     self.impersonate,
+                    self.trust_env,
                     f"，代理 {self.proxy}" if self.proxy else "",
                 )
                 return
@@ -185,8 +197,11 @@ class HTTPClient:
         import requests
 
         self.session = requests.Session()
+        self.session.trust_env = self.trust_env
         logger.info(
-            "HTTP 后端：requests（TLS 指纹与 Chrome 不一致，建议安装 curl_cffi）%s",
+            "HTTP 后端：requests（TLS 指纹与 Chrome 不一致，建议安装 curl_cffi，"
+            "trust_env=%s）%s",
+            self.trust_env,
             f"，代理 {self.proxy}" if self.proxy else "",
         )
 
