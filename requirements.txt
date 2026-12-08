@@ -6,3 +6,8 @@ redis>=5
 ddddocr==1.6.1
 numpy==1.26.4
 onnxruntime==1.17.3
+# 可选但强烈推荐：让取数请求的 TLS/JA3 与 HTTP2 指纹接近 Chrome，
+# 未安装时 vip_http.py 会自动回退 requests（TLS 指纹仍是 Python/OpenSSL）。
+curl_cffi>=0.11.0
+# requests 回退时使用 socks5 代理需要（curl_cffi 自带 socks 支持，不装也能用）
+PySocks>=1.7

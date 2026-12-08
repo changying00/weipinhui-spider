@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 import random
 from pathlib import Path
@@ -17,9 +18,14 @@ async def human_pause(page, low=300, high=800):
 
 
 async def human_type(locator, text):
-    """逐字输入、每字随机间隔，代替瞬间填完的 fill()"""
+    """逐字输入、对数正态节奏（偶尔停顿），代替固定 100ms 的机械输入。"""
     await locator.click(delay=random.randint(60, 150))
-    await locator.press_sequentially(text, delay=random.randint(80, 180))
+    for char in str(text):
+        await locator.press_sequentially(char, delay=0)
+        delay = min(0.55, max(0.04, random.lognormvariate(math.log(0.11), 0.45)))
+        await asyncio.sleep(delay)
+        if random.random() < 0.045:
+            await asyncio.sleep(random.uniform(0.3, 0.9))
 
 
 def crop_by_alpha(data: bytes):
@@ -240,8 +246,9 @@ async def drag_slider(page, handle, target_left: float):
     box = await handle.bounding_box()
     if box is None:
         raise RuntimeError('拖动按钮不可见')
-    start_x = box['x'] + box['width'] / 2
-    start_y = box['y'] + box['height'] / 2
+    # 起点在按钮内部随机偏移，不要每次都在正中心
+    start_x = box['x'] + box['width'] * random.uniform(0.30, 0.70)
+    start_y = box['y'] + box['height'] * random.uniform(0.35, 0.65)
 
     geom = await page.evaluate("""() => {
         const track = document.querySelector('[class*="vipsc_rslider_track"]');
@@ -255,15 +262,28 @@ async def drag_slider(page, handle, target_left: float):
     max_w = geom['max_w'] or 254
     il = geom['il']
 
-    await page.mouse.move(start_x, start_y, steps=random.randint(3, 6))
-    await human_pause(page, 150, 350)
+    # 先移到按钮附近，再落点；不要瞬移
+    await page.mouse.move(
+        start_x - random.uniform(20, 80),
+        start_y - random.uniform(10, 50),
+        steps=random.randint(4, 8),
+    )
+    await human_pause(page, 120, 320)
+    await page.mouse.move(start_x, start_y, steps=random.randint(2, 5))
+    await human_pause(page, 150, 380)
     await page.mouse.down()
-    await human_pause(page, 80, 200)
+    await human_pause(page, 90, 240)
 
-    # 先走一小段，实测「按钮位移 -> 拼图位移」倍率
+    # 先走一小段，实测「按钮位移 -> 拼图位移」倍率（分步发事件，每步都有间隔）
     probe = random.uniform(35, 55)
-    await page.mouse.move(start_x + probe, start_y + random.uniform(-1, 1), steps=4)
-    await page.wait_for_timeout(random.randint(80, 140))
+    probe_steps = random.randint(4, 8)
+    for index in range(1, probe_steps + 1):
+        await page.mouse.move(
+            start_x + probe * index / probe_steps,
+            start_y + random.uniform(-1.0, 1.0),
+        )
+        await page.wait_for_timeout(random.randint(10, 28))
+    await page.wait_for_timeout(random.randint(90, 160))
     left_now = await page.evaluate(
         "(() => { const e = document.querySelector('img[class*=\"vipsc_rslider_puzzle\"]');"
         " return e ? parseFloat(e.style.left || '0') : null; })()")
@@ -281,23 +301,38 @@ async def drag_slider(page, handle, target_left: float):
     total = max(0.0, min(total, max_w - 0.5))
     print(f'按钮目标位移 {total:.1f}px（上限 {max_w}px）')
 
-    # 从 probe 位置缓动到 total
+    # 从 probe 位置缓动到 total（先略过冲，再回拉）
     remain = total - probe
     if abs(remain) >= 1:
-        steps = max(4, int(abs(remain) / 5))
+        steps = max(6, int(abs(remain) / 5))
         for i in range(1, steps + 1):
             t = i / steps
             x = probe + remain * (1 - (1 - t) ** 3)
             await page.mouse.move(start_x + x, start_y + random.uniform(-1.2, 1.2))
-            await page.wait_for_timeout(random.randint(8, 22))
+            await page.wait_for_timeout(random.randint(9, 26))
 
-    await human_pause(page, 200, 450)
+        overshoot = 0.0
+        if total < max_w - 8 and random.random() < 0.55:
+            overshoot = random.uniform(2.0, 6.0)
+            await page.mouse.move(
+                start_x + total + overshoot,
+                start_y + random.uniform(-1.0, 1.0),
+            )
+            await human_pause(page, 70, 180)
+            await page.mouse.move(
+                start_x + total,
+                start_y + random.uniform(-1.0, 1.0),
+            )
+            await page.wait_for_timeout(random.randint(40, 110))
+
+    await human_pause(page, 220, 520)
     await page.mouse.up()
+    await page.wait_for_timeout(random.randint(80, 220))
 
 
-async def slider_verify(page, captured=None) -> bool:
-    """识别 + 拖动 + 判断结果，失败可刷新重试，返回是否通过"""
-    for attempt in range(1, 4):
+async def slider_verify(page, captured=None, max_attempts: int = 1) -> bool:
+    """识别 + 拖动 + 判断结果。默认只尝试 1 次，失败不刷新、不重试。"""
+    for attempt in range(1, max(1, int(max_attempts)) + 1):
         try:
             target_left = await solve_slider(page, captured)
         except Exception as e:
@@ -325,6 +360,11 @@ async def slider_verify(page, captured=None) -> bool:
         if await page.locator('img[class*="vipsc_rslider_puzzle"]').count() == 0:
             print('验证码面板已消失，视为通过')
             return True
+
+        # 默认只尝试 1 次：失败不刷新、不重试，避免连续挑战放大风险
+        if attempt >= max(1, int(max_attempts)):
+            print('验证码未通过，按策略停止（不刷新、不重试）')
+            break
 
         # 失败：刷新验证码，等新图加载后再重试
         refresh = page.locator('[class*="vipsc_rslider_img_refresh"]')
@@ -357,12 +397,17 @@ async def slider_verify(page, captured=None) -> bool:
 
 async def main():
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
+        # 测试脚本也用真实 Chrome，不用 bundled Chromium
+        browser = await p.chromium.launch(
+            headless=False,
+            channel='chrome',
+            args=['--disable-blink-features=AutomationControlled'],
+            ignore_default_args=['--enable-automation'],
+        )
         context = await browser.new_context(
-            viewport={
-                'width': 1080,
-                'height': 1280
-            }
+            no_viewport=True,
+            locale='zh-CN',
+            timezone_id='Asia/Shanghai',
         )
         # 创建页面
         page = await context.new_page()
@@ -392,8 +437,8 @@ async def main():
 
         # 前往页面
         try:
-            await page.goto('https://passport.vip.com/login?src=https%3A%2F%2Fwww.vip.com%2F%3Ftfs_fp_token%3DcwEAAzVqMawEjqbYk9p_uQZDAoKk6pbLE4OLL42GypFgNL68MeHdCKXTW0j-piCo7nocz5nOgiI6CkgpWc0UkDiV4t7YqGE%26wq%3D1%26waken_from%3Dweixiangke%26waken_uuid%3D1796619841691_d863093427d90bcd%26chanTag%3D6a3a10924df88ee933df88a06f4c50be%26app_no_failed%3D1%26nchl_param%3Dshare%26auto_wakeup%3D1%26tra_from%3Dtra%253AC01V4n18slj06d52%253A%2540_%25401796619840538%253Amig_code%253A6a3a10924df88ee933df88a06f4c50be%253Aac014n18sl000036bzr5y311ylrmhzfx%26st_name%3Dmst_tfs_punish_login',
-                      wait_until='load')
+            await page.goto('https://passport.vip.com/login?src=https%3A%2F%2Fwww.vip.com%2F',
+                            wait_until='load')
             # 点击账号密码登录
             await page.locator('div.J-tab-nav-item[data-current-item="form"]').click(delay=random.randint(80, 100))
 

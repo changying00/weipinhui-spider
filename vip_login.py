@@ -1,31 +1,36 @@
 # -*- coding: utf-8 -*-
-"""
-唯品会登录（自动识别验证码类型：滑动 / 点图）+ 反自动化检测 + cookies 存储。
+"""唯品会登录：真实 Chrome 持久化 profile + 拟人行为 + 风控状态机。
 
-验证码自动选择：
-    - 滑动验证码（vipsc_rslider_*）：本地识别缺口，仿真拖动（复用 vip_login_huadong.py）
-    - 点选验证码（vipsc_qimg / vipsc_code_pop）：超级鹰打码，按坐标点选
+相对旧版的关键变化（对应 README「风控与隐蔽性」）：
 
-依赖：
-    pip install playwright pillow redis ddddocr opencv-python numpy
-    python -m playwright install chromium  # 用本机 Chrome 时可以跳过
-    chaojiying.py、vip_login_huadong.py 放在本文件同目录
+1. **每账号一个持久化 profile**：``data/profiles/<账号>``。
+   设备指纹、mars_cid、tfs_fp_token、localStorage、history 跨会话稳定，
+   不再每次登录都变成「全新设备」。
+2. **移除自相矛盾的 STEALTH_JS**：真实 Chrome + 正确启动参数
+   （``--disable-blink-features=AutomationControlled``、
+   ``ignore_default_args=["--enable-automation"]``）即可，
+   伪造 plugins / chrome.runtime / permissions 反而会被通用检测识别。
+3. **先预热再登录**：访问首页/类目页、滚动、移动鼠标，再从页面「登录」入口进入。
+4. **拟人输入/点击/验证码**：贝塞尔鼠标轨迹、对数正态键盘节奏、验证码点击不瞬移。
+5. **风控即停**：识别 TFS punish / 强制短信 / 身份核验后立即返回，
+   不刷新验证码、不重复提交、不无限重试。
+6. **登录结果文件**：``data/login_results/<账号>.json`` 记录状态与退出码，
+   主爬虫按状态冷却账号，不再只凭 ``exit 1`` 猜原因。
 
-运行：
+退出码：
+    0 成功 / 2 配置错误 / 10 账号密码错误 / 11 验证码失败 /
+    12 TFS punish / 13 需要短信或身份核验 / 14 超时 /
+    15 需要人工 / 16 profile 被占用
+
+手动登录（已风控账号、需要短信时强烈建议）：
+    set VIP_LOGIN_MODE=manual
     python vip_login.py
-    python vip_login.py --test-stealth
 
-强制指定验证码方案（调试用，跳过自动识别）：
-    VIP_FORCE_CAPTCHA=slider
-    VIP_FORCE_CAPTCHA=click
-
-账号信息可以用环境变量覆盖：
-    VIP_USERNAME / VIP_PASSWORD / VIP_ACCOUNT_ID
-    VIP_COOKIE_FILE / VIP_STORAGE_FILE
-    CHAOJIYING_USER / CHAOJIYING_PASSWORD / CHAOJIYING_SOFT_ID
-    REDIS_HOST / REDIS_PORT / REDIS_DB / REDIS_USERNAME / REDIS_PASSWORD
-    VIP_HEADLESS=1  # 默认 False，登录必须看到浏览器验证码时不要开
+自动失败后转人工：
+    set VIP_MANUAL_FALLBACK=1
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
@@ -33,11 +38,39 @@ import logging
 import os
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
+from urllib.parse import urlencode
 
 from PIL import Image
 from playwright.async_api import async_playwright
+
+from chaojiying import Chaojiying_Client
+from vip_login_huadong import slider_verify
+import vip_stealth
+from vip_stealth import (
+    LoginRisk,
+    ProfileLocked,
+    account_profile_dir,
+    business_probe,
+    classify_login_state,
+    classify_probe,
+    collect_browser_meta,
+    enter_login,
+    human_click,
+    human_move,
+    human_type,
+    launch_account_context,
+    log_stealth_state,
+    release_profile_lock,
+    warm_up,
+    write_login_result,
+    LOGIN_URL,
+    STATUS_EXIT_CODES,
+    STRONG_AUTH_COOKIES,
+)
 
 try:
     import redis
@@ -46,24 +79,11 @@ except ImportError:
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
-sys.path.insert(0, str(SCRIPT_DIR.parent))
-
-try:
-    from chaojiying import Chaojiying_Client
-except ImportError as exc:
-    raise SystemExit(
-        "找不到 chaojiying.py。请把它放在 vip_login.py 同目录或上一级目录。"
-    ) from exc
-
-try:
-    # 滑动验证码方案：识别 + 拖动（见 vip_login_huadong.py）
-    from vip_login_huadong import slider_verify
-except ImportError as exc:
-    raise SystemExit(
-        "找不到 vip_login_huadong.py（滑动验证码方案），请与本文件放在同一目录。"
-    ) from exc
-
+DATA_DIR = SCRIPT_DIR / "data"
+COOKIE_DIR = DATA_DIR / "cookies"
+SCREENSHOT_DIR = DATA_DIR / "screenshots"
+COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 BEIJING_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 
@@ -79,12 +99,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("vip-login")
-
-DATA_DIR = SCRIPT_DIR / "data"
-COOKIE_DIR = DATA_DIR / "cookies"
-SCREENSHOT_DIR = DATA_DIR / "screenshots"
-COOKIE_DIR.mkdir(parents=True, exist_ok=True)
-SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 COOKIE_FILE = Path(
     os.getenv(
@@ -103,11 +117,36 @@ CAPTCHA_FILE = SCREENSHOT_DIR / "captcha_with_rule.png"
 
 VIP_USERNAME = os.getenv("VIP_USERNAME", "").strip()
 VIP_PASSWORD = os.getenv("VIP_PASSWORD", "")
-VIP_ACCOUNT_ID = os.getenv("VIP_ACCOUNT_ID", "").strip()
+VIP_ACCOUNT_ID = os.getenv("VIP_ACCOUNT_ID", "").strip() or "default"
 CHAOJIYING_USER = os.getenv("CHAOJIYING_USER", "").strip()
 CHAOJIYING_PASSWORD = os.getenv("CHAOJIYING_PASSWORD", "")
 CHAOJIYING_SOFT_ID = os.getenv("CHAOJIYING_SOFT_ID", "").strip()
 FORCE_CAPTCHA = os.getenv("VIP_FORCE_CAPTCHA", "").strip().lower()
+LOGIN_MODE = os.getenv("VIP_LOGIN_MODE", "auto").strip().lower()
+MANUAL_FALLBACK = os.getenv("VIP_MANUAL_FALLBACK", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+CAPTCHA_MAX_ATTEMPTS = max(
+    1,
+    int(os.getenv("VIP_CAPTCHA_MAX_ATTEMPTS", "1")),
+)
+MANUAL_LOGIN_TIMEOUT = int(os.getenv("VIP_MANUAL_LOGIN_TIMEOUT", "900"))
+DEBUG_CAPTCHA = os.getenv("VIP_DEBUG_CAPTCHA", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+IS_HEADLESS = os.getenv("VIP_HEADLESS", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
+CATEGORY_TAB_URL = (
+    "https://mapi-pc.vip.com/vips-mobile/rest/shopping/pc/category/index/get_tab_data/v1"
+)
 
 chaojiying = Chaojiying_Client(
     CHAOJIYING_USER,
@@ -115,108 +154,27 @@ chaojiying = Chaojiying_Client(
     CHAOJIYING_SOFT_ID,
 )
 
-AUTH_COOKIE_NAMES = {
-    "PASSPORT_ACCESS_TOKEN",
-    "VipUID",
-    "VipRUID",
-    "VipLID",
-}
-
-LOGIN_URL = (
-    "https://passport.vip.com/login?src=https%3A%2F%2Flist.vip.com%2F"
-    "autolist.html%3Frule_id%3D52041296%26title%3D%25E7%2582%25B9%25E5%25BF%2583"
-    "%25E7%25B3%2595%25E7%2582%25B9%26refer_url%3Dhttps%253A%252F%252Fcategory.vip.com"
-    "%252Fhome%26tfs_url%3D%252F%252Fmapi-pc.vip.com%252Fvips-mobile%252Frest"
-    "%252Fshopping%252Fpc%252Fproduct%252Flist%252Frank%252Frule%252Fv2"
-)
-
-MANUAL_LOGIN_TIMEOUT = int(os.getenv("VIP_MANUAL_LOGIN_TIMEOUT", "600"))
-
-
-STEALTH_JS = r"""
-(() => {
-    // 隐藏 webdriver 标志
-    try {
-        Object.defineProperty(navigator, 'webdriver', {
-            get: () => undefined
-        });
-    } catch (e) {}
-
-    // 模拟 chrome 对象
-    try {
-        window.chrome = window.chrome || {};
-        window.chrome.runtime = window.chrome.runtime || {};
-    } catch (e) {}
-
-    // 模拟 plugins
-    try {
-        Object.defineProperty(navigator, 'plugins', {
-            get: () => [1, 2, 3, 4, 5]
-        });
-    } catch (e) {}
-
-    // 模拟 languages
-    try {
-        Object.defineProperty(navigator, 'languages', {
-            get: () => ['zh-CN', 'zh', 'en']
-        });
-    } catch (e) {}
-
-    // 修复 permissions
-    try {
-        const originalQuery = window.navigator.permissions.query;
-        window.navigator.permissions.query = (parameters) => (
-            parameters.name === 'notifications'
-                ? Promise.resolve({ state: Notification.permission })
-                : originalQuery(parameters)
-        );
-    } catch (e) {}
-})();
-"""
-
-
 _redis_conn = None
 _redis_checked = False
 
 
-def is_headless():
-    return os.getenv("VIP_HEADLESS", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+class CaptchaFailed(RuntimeError):
+    """验证码识别/拖动失败。"""
 
 
-async def create_stealth_page(playwright):
-    """创建带反检测的 Chrome 浏览器、上下文和页面。"""
-    browser = await playwright.chromium.launch(
-        headless=is_headless(),
-        channel="chrome",
-        args=[
-            "--disable-blink-features=AutomationControlled",
-            "--disable-infobars",
-            "--no-default-browser-check",
-        ],
-        ignore_default_args=["--enable-automation"],
-    )
-
-    try:
-        context = await browser.new_context(
-            viewport={"width": 1440, "height": 900},
-            locale="zh-CN",
-            timezone_id="Asia/Shanghai",
-            color_scheme="light",
-            extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
-        )
-        await context.add_init_script(STEALTH_JS)
-        page = await context.new_page()
-        return browser, context, page
-    except Exception:
-        await browser.close()
-        raise
+@dataclass
+class LoginOutcome:
+    status: str
+    message: str = ""
+    probe: dict | None = None
+    page_url: str = ""
+    extra: dict = field(default_factory=dict)
 
 
-def write_json_atomic(path, data):
+# ---------------------------------------------------------------------------
+# 工具
+# ---------------------------------------------------------------------------
+def write_json_atomic(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(
@@ -256,12 +214,15 @@ def get_redis():
     return _redis_conn
 
 
-def save_cookies(cookies, storage_state, user_agent, user_agent_data=None):
+def save_cookies(cookies, storage_state, browser_meta, probe=None):
+    """按账号保存 cookies 快照；不写跨账号共享的 vip:* 通用键。"""
     payload = {
         "saved_at": time.time(),
         "account_id": VIP_ACCOUNT_ID,
-        "user_agent": user_agent,
-        "user_agent_data": user_agent_data,
+        "user_agent": (browser_meta or {}).get("ua"),
+        "user_agent_data": (browser_meta or {}).get("ua_data"),
+        "browser_meta": browser_meta or {},
+        "probe": probe,
         "cookies": cookies,
     }
     write_json_atomic(COOKIE_FILE, payload)
@@ -283,31 +244,15 @@ def save_cookies(cookies, storage_state, user_agent, user_agent_data=None):
         for cookie in cookies
         if cookie.get("name") and cookie.get("value") is not None
     )
+    prefix = f"vip:{VIP_ACCOUNT_ID or 'default'}"
     try:
         pipe = connection.pipeline()
-        # 三个账号共用 Redis 时，按账号名区分；同时保留通用的 vip:* 键
-        if VIP_ACCOUNT_ID:
-            prefix = f"vip:{VIP_ACCOUNT_ID}"
-            pipe.set(f"{prefix}:cookies", json.dumps(cookies, ensure_ascii=False))
-            pipe.set(f"{prefix}:cookie_str", cookie_str)
-            pipe.set(
-                f"{prefix}:cookies_payload",
-                json.dumps(payload, ensure_ascii=False),
-            )
-            if storage_state:
-                pipe.set(
-                    f"{prefix}:storage_state",
-                    json.dumps(storage_state, ensure_ascii=False),
-                )
-        pipe.set("vip:cookies", json.dumps(cookies, ensure_ascii=False))
-        pipe.set("vip:cookie_str", cookie_str)
-        pipe.set(
-            "vip:cookies_payload",
-            json.dumps(payload, ensure_ascii=False),
-        )
+        pipe.set(f"{prefix}:cookies", json.dumps(cookies, ensure_ascii=False))
+        pipe.set(f"{prefix}:cookie_str", cookie_str)
+        pipe.set(f"{prefix}:cookies_payload", json.dumps(payload, ensure_ascii=False))
         if storage_state:
             pipe.set(
-                "vip:storage_state",
+                f"{prefix}:storage_state",
                 json.dumps(storage_state, ensure_ascii=False),
             )
         pipe.execute()
@@ -316,55 +261,199 @@ def save_cookies(cookies, storage_state, user_agent, user_agent_data=None):
         logger.warning("写入 Redis 失败，本地文件仍然可用：%s", exc)
 
 
-async def wait_for_login(page):
-    def left_passport(url):
-        return "passport.vip.com" not in str(url)
-
+def screenshot(page, name: str) -> None:
     try:
-        await page.wait_for_url(left_passport, timeout=30000)
-        return
-    except Exception:
-        logger.warning(
-            "自动登录没有完成。请在打开的浏览器里手动完成登录，最多等待 %s 秒……",
-            MANUAL_LOGIN_TIMEOUT,
-        )
-
-    try:
-        await page.wait_for_url(
-            left_passport,
-            timeout=MANUAL_LOGIN_TIMEOUT * 1000,
-        )
+        SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        path = SCREENSHOT_DIR / name
+        page.screenshot(path=str(path))
+        logger.info("截图已保存：%s", path)
     except Exception as exc:
-        raise RuntimeError(f"登录失败或超时，当前页面：{page.url}") from exc
+        logger.debug("截图失败：%s", exc)
 
 
-async def fill_login_form(page):
-    """切到账号密码登录 tab，填账号密码并勾选协议。"""
+def _account_from_env() -> dict:
+    proxy = None
+    raw_proxy = os.getenv("VIP_ACCOUNT_PROXY", "").strip()
+    if raw_proxy:
+        try:
+            proxy = json.loads(raw_proxy)
+        except json.JSONDecodeError:
+            logger.warning("VIP_ACCOUNT_PROXY 不是合法 JSON，忽略代理配置")
+            proxy = None
+    return {
+        "id": VIP_ACCOUNT_ID,
+        "username": VIP_USERNAME,
+        "password": VIP_PASSWORD,
+        "profile_dir": os.getenv("VIP_PROFILE_DIR", "").strip() or None,
+        "proxy": proxy,
+        "locale": os.getenv("VIP_LOCALE", "zh-CN"),
+        "timezone": os.getenv("VIP_TIMEZONE", "Asia/Shanghai"),
+        "accept_language": os.getenv("VIP_ACCEPT_LANGUAGE", "zh-CN,zh;q=0.9"),
+    }
+
+
+def _cookie_dict(cookies) -> dict:
+    return {
+        item.get("name"): item.get("value")
+        for item in cookies
+        if item.get("name") and item.get("value") is not None
+    }
+
+
+def _has_strong_auth(cookies) -> bool:
+    return any(
+        item.get("name") in STRONG_AUTH_COOKIES and item.get("value")
+        for item in cookies
+    )
+
+
+def _build_probe_url(cookies: list[dict], browser_meta: dict) -> str:
+    cookie_map = _cookie_dict(cookies)
+    params = {
+        "app_name": "shop_pc",
+        "app_version": "4.0",
+        "warehouse": "VIP_HZ",
+        "fdc_area_id": "104101101",
+        "client": "pc",
+        "mobile_platform": "1",
+        "province_id": "104101",
+        "api_key": "70f71280d5d547b2a7bb370a529aeea1",
+        "user_id": cookie_map.get("VipRUID") or "",
+        "mars_cid": cookie_map.get("mars_cid") or "",
+        "wap_consumer": "b",
+        "is_default_area": "1",
+        "hierarchyId": "117",
+        "categoryId": "30074",
+        "clientFrom": "PC",
+        "net": "wifi",
+        "width": str(
+            (browser_meta or {}).get("screen_width")
+            or (browser_meta or {}).get("inner_width")
+            or 1920
+        ),
+        "height": str(
+            (browser_meta or {}).get("screen_height")
+            or (browser_meta or {}).get("inner_height")
+            or 1080
+        ),
+        "pcmpWidth": "750",
+        "mobile_channel": "nature",
+        "functions": "jumper",
+        "_": str(int(time.time() * 1000)),
+    }
+    token = cookie_map.get("tfs_fp_token")
+    if token:
+        params["tfs_fp_token"] = token
+    return f"{CATEGORY_TAB_URL}?{urlencode(params)}"
+
+
+async def _probe_with_fallback(page, context, cookies, browser_meta) -> dict:
+    url = _build_probe_url(cookies, browser_meta)
+    result = await business_probe(page, url)
+    if int(result.get("status") or 0) != 0:
+        return result
+
+    # fetch 被 CORS 拦截时，用新标签页直接打开接口（真实 Chrome 请求）
+    try:
+        api_page = await context.new_page()
+        try:
+            await api_page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            text = await api_page.evaluate(
+                "() => document.body ? document.body.innerText : ''"
+            )
+        finally:
+            await api_page.close()
+        data = json.loads(text)
+        return {
+            "status": 200,
+            "code": data.get("code"),
+            "msg": data.get("msg"),
+            "hasData": bool(data.get("data")),
+            "sample": None,
+        }
+    except Exception as exc:
+        logger.warning("业务探针回退失败：%s", exc)
+        return result
+
+
+async def _outcome_from_probe(
+    page,
+    context,
+    cookies,
+    probe,
+    reason: str,
+) -> LoginOutcome:
+    status = classify_probe(probe)
+    page_url = ""
+    try:
+        page_url = page.url
+    except Exception:
+        pass
+
+    # 只要拿到强登录态就保存（探针失败可能是 CORS/网络问题，
+    # 不能让一次有效登录白丢）；探针状态单独记录。
+    browser_meta = None
+    if _has_strong_auth(cookies):
+        browser_meta = await collect_browser_meta(page)
+        try:
+            storage_state = await context.storage_state()
+        except Exception as exc:
+            logger.warning("获取 storage_state 失败：%s", exc)
+            storage_state = None
+        save_cookies(cookies, storage_state, browser_meta, probe)
+
+    if status == "ok":
+        logger.info("登录成功，cookies 数量：%s", len(cookies))
+        return LoginOutcome(
+            "ok",
+            reason,
+            probe=probe,
+            page_url=page_url,
+            extra={"browser_meta": browser_meta or {}},
+        )
+
+    if status in ("tfs_punish", "tfs_captcha", "tfs_verify"):
+        logger.error("登录后业务接口仍被风控：%s（probe=%s）", reason, probe)
+        return LoginOutcome(status, reason, probe=probe, page_url=page_url)
+
+    logger.error("登录后业务探针失败（%s）：%s", reason, probe)
+    return LoginOutcome("timeout", f"{reason}；业务探针失败", probe=probe, page_url=page_url)
+
+
+# ---------------------------------------------------------------------------
+# 登录表单 / 验证码
+# ---------------------------------------------------------------------------
+async def fill_login_form(page) -> None:
+    """切到账号密码登录 tab，拟人输入账号密码并勾选协议。"""
     tab = page.locator('[data-current-item="form"]')
-    await tab.wait_for(state="visible", timeout=15000)
-    await tab.scroll_into_view_if_needed()
-    await tab.click()
+    await tab.wait_for(state="visible", timeout=20000)
+    await human_click(page, tab.first)
 
-    await page.type("input#J_login_name", VIP_USERNAME, delay=100)
-    await page.type("input#J_login_pwd", VIP_PASSWORD, delay=100)
+    username = page.locator("input#J_login_name")
+    password = page.locator("input#J_login_pwd")
+    await username.wait_for(state="visible", timeout=15000)
+    await human_type(page, username, VIP_USERNAME)
+    await page.wait_for_timeout(250)
+    await human_type(page, password, VIP_PASSWORD)
 
     try:
         agree = page.locator("#J_login_agree")
         if not await agree.is_checked():
-            await page.locator('label[for="J_login_agree"]').first.click()
+            await human_click(page, page.locator('label[for="J_login_agree"]').first)
     except Exception:
-        # 兜底：原来的 XPath
-        await page.locator(
-            '//*[@id="J_login_form"]/div[6]/div[1]/div[1]/label'
-        ).click()
+        try:
+            await human_click(
+                page,
+                page.locator(
+                    '//*[@id="J_login_form"]/div[6]/div[1]/div[1]/label'
+                ).first,
+            )
+        except Exception as exc:
+            logger.warning("勾选协议失败：%s", exc)
 
 
-async def detect_captcha_type(page, timeout=25.0):
-    """登录提交后判断出现的是哪种验证码：'slider' / 'click' / 'none' / None(超时)
-
-    滑动验证码的元素只在需要挑战时才动态创建（vipsc_rslider_*），
-    点选验证码是 vipsc_qimg 悬浮图标 + vipsc_code_pop 弹窗。
-    """
+async def detect_captcha_type(page, context, timeout=25.0):
+    """提交后判断：slider / click / none / tfs_punish / tfs_verify / sms_required / None。"""
     if FORCE_CAPTCHA in ("slider", "click"):
         logger.warning("VIP_FORCE_CAPTCHA=%s，强制使用该验证码方案", FORCE_CAPTCHA)
         return FORCE_CAPTCHA
@@ -372,34 +461,37 @@ async def detect_captcha_type(page, timeout=25.0):
     deadline = time.time() + timeout
     qimg_seen_at = None
     while time.time() < deadline:
-        if "passport.vip.com" not in page.url:
+        state = await classify_login_state(page, context)
+        if state in ("tfs_punish", "tfs_verify", "sms_required"):
+            return state
+        if state == "captcha_slider":
+            return "slider"
+        if state == "captcha_click":
+            now = time.time()
+            if qimg_seen_at is None:
+                qimg_seen_at = now
+            elif now - qimg_seen_at >= 3.0:
+                return "click"
+        else:
+            qimg_seen_at = None
+        if state == "ok" and "passport.vip.com" not in page.url:
             return "none"
-
-        try:
-            if await page.locator('[class*="vipsc_rslider_track"]').count() > 0:
-                return "slider"
-        except Exception:
-            pass
-
-        try:
-            qimg = page.locator("img.vipsc_qimg")
-            visible = await qimg.count() > 0 and await qimg.first.is_visible()
-            if visible:
-                # 点选图标可能一开始就在页面上，多观察几秒确认不是滑动验证码
-                now = time.time()
-                if qimg_seen_at is None:
-                    qimg_seen_at = now
-                elif now - qimg_seen_at >= 3.0:
-                    return "click"
-        except Exception:
-            pass
-
         await page.wait_for_timeout(500)
     return None
 
 
-async def handle_slider_captcha(page, captcha_images):
-    """滑块验证码：悬停展开图片区 -> 本地识别缺口 -> 仿真拖动 -> 再次点登录。"""
+async def _form_error_text(page) -> str:
+    try:
+        return await page.evaluate(
+            "() => [...document.querySelectorAll('.J_form_tip')]"
+            ".map(e => (e.textContent || '').trim()).filter(Boolean).join(' | ')"
+        )
+    except Exception:
+        return ""
+
+
+async def handle_slider_captcha(page, context, captcha_images):
+    """滑块验证码：悬停展开 -> 识别缺口 -> 单次拟人拖动。"""
     logger.info("检测到【滑动验证码】，开始自动识别……")
 
     try:
@@ -409,7 +501,6 @@ async def handle_slider_captcha(page, captcha_images):
     except Exception:
         pass
 
-    # 悬停滑块条，展开验证码图片区
     rect = await page.evaluate(
         """() => {
             const t = document.querySelector('[class*="vipsc_rslider_track"]');
@@ -419,10 +510,11 @@ async def handle_slider_captcha(page, captcha_images):
     )
     if rect:
         tx, ty = rect[0] + 40, rect[1] + rect[3] / 2
-        await page.mouse.move(tx - 100, ty - 100, steps=8)
-        await page.mouse.move(tx, ty, steps=8)
+        await human_move(page, tx - 120, ty - 80)
+        await page.wait_for_timeout(300)
+        await human_move(page, tx, ty)
         logger.info("已悬停滑块条，展开图片区")
-    await page.wait_for_timeout(1200)
+        await page.wait_for_timeout(1200)
 
     try:
         await page.wait_for_selector(
@@ -431,9 +523,8 @@ async def handle_slider_captcha(page, captcha_images):
             timeout=30000,
         )
     except Exception as exc:
-        raise RuntimeError(f"等待滑块元素超时：{exc}") from exc
+        raise CaptchaFailed(f"等待滑块元素超时：{exc}") from exc
 
-    # 等拼图图片真正加载完成（图片服务可能较慢，元素存在不代表图片可用）
     try:
         await page.wait_for_function(
             """() => {
@@ -445,111 +536,103 @@ async def handle_slider_captcha(page, captcha_images):
         logger.info("验证码图片已加载")
     except Exception:
         logger.warning("验证码图片加载状态未确认，继续尝试识别")
-    await page.wait_for_timeout(500)
+    await page.wait_for_timeout(600)
 
-    passed = await slider_verify(page, captcha_images)
+    passed = await slider_verify(
+        page,
+        captcha_images,
+        max_attempts=CAPTCHA_MAX_ATTEMPTS,
+    )
     if not passed:
-        raise RuntimeError("滑动验证码自动识别未通过")
+        raise CaptchaFailed("滑动验证码自动识别未通过（不刷新、不重试）")
     logger.info("滑动验证码通过")
 
-    # 验证码通过后，再次点击登录提交
-    await page.wait_for_timeout(800)
+    state = await classify_login_state(page, context)
+    if state in ("tfs_punish", "tfs_verify", "sms_required"):
+        raise LoginRisk(state, f"验证码通过后出现风控：{state}")
+
+    # 部分场景 SDK 不会自动提交，仍停留在登录页时补一次点击
+    await page.wait_for_timeout(1200)
     if "passport.vip.com" in page.url:
         try:
-            await page.locator("button#J_login_submit").click(timeout=8000)
+            await human_click(page, page.locator("button#J_login_submit").first)
             logger.info("已再次点击登录")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("再次点击登录失败（可能已自动提交）：%s", exc)
 
 
-async def handle_click_captcha(page, captcha_images=None):
-    """点选验证码：超级鹰识别 -> 按坐标依次点击 -> 再次点登录。"""
+async def handle_click_captcha(page, context):
+    """点选验证码：超级鹰识别 -> 拟人逐点点击。"""
     if not (CHAOJIYING_USER and CHAOJIYING_PASSWORD and CHAOJIYING_SOFT_ID):
-        raise RuntimeError(
+        raise CaptchaFailed(
             "未配置超级鹰账号，无法处理点选验证码："
             "请设置 CHAOJIYING_USER / CHAOJIYING_PASSWORD / CHAOJIYING_SOFT_ID"
         )
     logger.info("检测到【点选验证码】，使用超级鹰识别……")
 
-    # 1. 悬浮，让验证码弹窗出现
     trigger = page.locator("img.vipsc_qimg")
-    await trigger.wait_for(state="visible", timeout=15000)
-    await trigger.hover()
+    await trigger.wait_for(state="visible", timeout=20000)
+    trigger_box = await trigger.first.bounding_box()
+    if trigger_box:
+        await human_move(
+            page,
+            trigger_box["x"] + trigger_box["width"] / 2,
+            trigger_box["y"] + trigger_box["height"] / 2,
+        )
+    await trigger.first.hover()
 
     popup = page.locator("div.vipsc_code_pop")
     try:
-        await popup.wait_for(state="visible", timeout=10000)
-    except Exception:
-        # 兜底：也许实际是滑动验证码（模板加载较慢导致误判）
-        if "passport.vip.com" not in page.url:
-            logger.info("页面已离开登录页，视为登录完成")
-            return
+        await popup.wait_for(state="visible", timeout=15000)
+    except Exception as exc:
+        state = await classify_login_state(page, context)
+        if state in ("tfs_punish", "tfs_verify", "sms_required"):
+            raise LoginRisk(state, f"点选弹窗未出现，页面提示：{state}") from exc
         if await page.locator('[class*="vipsc_rslider_track"]').count() > 0:
-            logger.warning("点选弹窗未出现，检测到滑块元素，回退到滑动验证码方案")
-            await handle_slider_captcha(page, captcha_images or [])
+            logger.warning("点选弹窗未出现，回退到滑动验证码方案")
+            await handle_slider_captcha(page, context, [])
             return
-        raise
+        raise CaptchaFailed(f"点选弹窗未出现：{exc}") from exc
 
-    # 2. 固定弹窗，避免截图时 hover 消失
-    await page.add_style_tag(
-        content="""
-            div.vipsc_code_pop,
-            div.vipsc_code_pop.vipsc_d_hide {
-                display: block !important;
-                visibility: visible !important;
-                opacity: 1 !important;
-            }
-        """
-    )
-    await popup.evaluate("el => el.classList.remove('vipsc_d_hide')")
-
-    # 3. 等验证码图片加载完成
     code_img = popup.locator("img.vipsc_code_img")
     await code_img.wait_for(state="visible", timeout=15000)
-    await code_img.evaluate("img => img.decode()")
+    try:
+        await code_img.evaluate("img => img.decode()")
+    except Exception:
+        pass
 
-    # 4. 获取绿色验证码和规则条的坐标
+    # 直接对验证码元素截图：不需要改 DOM 样式，也不需要整页裁剪
+    try:
+        image_bytes = await code_img.screenshot(timeout=15000)
+    except Exception as exc:
+        raise CaptchaFailed(f"验证码截图失败：{exc}") from exc
+
+    if DEBUG_CAPTCHA:
+        CAPTCHA_FILE.write_bytes(image_bytes)
+        logger.info("验证码调试图：%s", CAPTCHA_FILE)
+
     code_box = await code_img.bounding_box()
-    rule_box = await page.locator(".vipsc_ckinline_box").bounding_box()
-    if not code_box or not rule_box:
-        raise RuntimeError("验证码区域不可见")
+    if not code_box or not code_box.get("width") or not code_box.get("height"):
+        raise CaptchaFailed("验证码区域不可见")
 
-    left = min(code_box["x"], rule_box["x"])
-    top = min(code_box["y"], rule_box["y"])
-    right = max(
-        code_box["x"] + code_box["width"],
-        rule_box["x"] + rule_box["width"],
+    with Image.open(BytesIO(image_bytes)) as image:
+        image_width, image_height = image.size
+    scale_x = image_width / float(code_box["width"])
+    scale_y = image_height / float(code_box["height"])
+
+    # 打码期间把鼠标停在弹窗图片上，避免 hover 弹窗因鼠标离开而自动隐藏
+    await human_move(
+        page,
+        code_box["x"] + code_box["width"] / 2,
+        code_box["y"] + code_box["height"] / 2,
     )
-    bottom = max(
-        code_box["y"] + code_box["height"],
-        rule_box["y"] + rule_box["height"],
-    )
-    logger.info("验证码区域：%s %s %s %s", left, top, right, bottom)
+    await page.wait_for_timeout(200)
 
-    # 5. 截整个浏览器视口
-    await page.screenshot(path=str(SCREENSHOT_FILE))
-
-    # 6. 从整页截图里裁剪
-    viewport_width = await page.evaluate("window.innerWidth")
-    viewport_height = await page.evaluate("window.innerHeight")
-    with Image.open(SCREENSHOT_FILE) as full:
-        scale_x = full.width / viewport_width
-        scale_y = full.height / viewport_height
-        crop_box = (
-            round(left * scale_x),
-            round(top * scale_y),
-            round(right * scale_x),
-            round(bottom * scale_y),
-        )
-        full.crop(crop_box).save(CAPTCHA_FILE)
-
-    # 7. 超级鹰识别
-    image_bytes = CAPTCHA_FILE.read_bytes()
-    result = chaojiying.PostPic(image_bytes, 9103)
+    # 打码是阻塞网络调用，放到线程里，避免卡住浏览器事件循环
+    result = await asyncio.to_thread(chaojiying.PostPic, image_bytes, 9103)
     if str(result.get("err_no")) != "0":
-        raise RuntimeError(
-            f"超级鹰识别失败：{result.get('err_no')} "
-            f"{result.get('err_str')}"
+        raise CaptchaFailed(
+            f"超级鹰识别失败：{result.get('err_no')} {result.get('err_str')}"
         )
 
     points = []
@@ -560,15 +643,21 @@ async def handle_click_captcha(page, captcha_images=None):
         x_str, y_str = item.split(",")
         points.append((float(x_str), float(y_str)))
     if not points:
-        raise RuntimeError(f"超级鹰没有返回点击坐标：{result}")
+        raise CaptchaFailed(f"超级鹰没有返回点击坐标：{result}")
 
     logger.info("验证码点击顺序：%s", points)
-
-    # 8. 按顺序点击
     await page.bring_to_front()
+    try:
+        if not await popup.first.is_visible():
+            raise CaptchaFailed("打码期间验证码弹窗已消失，未点击（不重试）")
+    except CaptchaFailed:
+        raise
+    except Exception:
+        pass
+
     for index, (image_x, image_y) in enumerate(points, start=1):
-        click_x = left + image_x / scale_x
-        click_y = top + image_y / scale_y
+        click_x = code_box["x"] + image_x / scale_x
+        click_y = code_box["y"] + image_y / scale_y
         logger.info(
             "第 %s 次点击：图片坐标=(%s, %s)，页面坐标=(%.1f, %.1f)",
             index,
@@ -577,155 +666,293 @@ async def handle_click_captcha(page, captcha_images=None):
             click_x,
             click_y,
         )
-        await page.mouse.click(click_x, click_y)
-        await page.wait_for_timeout(500)
+        await human_move(page, click_x, click_y)
+        await page.wait_for_timeout(180)
+        await page.mouse.down()
+        await page.wait_for_timeout(70)
+        await page.mouse.up()
+        await page.wait_for_timeout(550)
 
-    # 9. 等验证码自动校验；如果还停在登录页就再点一次登录
-    await page.wait_for_timeout(1500)
+        state = await classify_login_state(page, context)
+        if state in ("tfs_punish", "tfs_verify", "sms_required"):
+            raise LoginRisk(state, f"点选验证码过程中出现风控：{state}")
+
+    await page.wait_for_timeout(1800)
     if "passport.vip.com" in page.url:
         try:
-            await page.locator("button#J_login_submit").click(timeout=5000)
+            await human_click(page, page.locator("button#J_login_submit").first)
         except Exception:
             pass
 
 
-async def login_and_save():
+# ---------------------------------------------------------------------------
+# 登录主流程
+# ---------------------------------------------------------------------------
+async def _manual_flow(
+    page,
+    context,
+    cookies_for_probe,
+    reason: str,
+) -> LoginOutcome:
+    if IS_HEADLESS:
+        return LoginOutcome(
+            "needs_manual",
+            "headless 模式无法人工登录，请设置 VIP_HEADLESS=0",
+        )
+    if "passport.vip.com" not in page.url:
+        try:
+            await page.goto(
+                LOGIN_URL,
+                wait_until="domcontentloaded",
+                timeout=60000,
+                referer="https://www.vip.com/",
+            )
+        except Exception as exc:
+            logger.warning("打开发登录页失败：%s", exc)
+
+    logger.warning("=" * 70)
+    logger.warning("需要人工登录：%s", reason)
+    logger.warning(
+        "请在弹出的 Chrome 窗口完成登录 / 短信验证 / 扫码，最长等待 %s 秒……",
+        MANUAL_LOGIN_TIMEOUT,
+    )
+    logger.warning("=" * 70)
+
+    state = await vip_stealth.wait_for_login(
+        page,
+        context,
+        timeout_ms=MANUAL_LOGIN_TIMEOUT * 1000,
+    )
+    if state in ("tfs_punish", "tfs_verify", "sms_required"):
+        return LoginOutcome(state, f"人工登录阶段仍被风控：{state}")
+    if state != "ok":
+        return LoginOutcome("needs_manual", "等待人工登录超时")
+
+    cookies = await context.cookies()
+    if not _has_strong_auth(cookies):
+        return LoginOutcome("needs_manual", "人工登录后没有强登录态 cookie")
+    browser_meta = await collect_browser_meta(page)
+    probe = await _probe_with_fallback(page, context, cookies, browser_meta)
+    return await _outcome_from_probe(
+        page,
+        context,
+        cookies,
+        probe,
+        "人工登录完成",
+    )
+
+
+async def _run_login_flow(page, context, account, captcha_images=None) -> LoginOutcome:
+    captcha_images = captcha_images or []
+    await log_stealth_state(page)
+
+    first_run = not (account_profile_dir(account) / "Default").exists()
+    await warm_up(page, account, first_run=first_run)
+    page = await enter_login(page, context)
+    await page.bring_to_front()
+
+    # 持久化 profile 可能已经是登录态：先验证，避免重复登录制造风险
+    cookies = await context.cookies()
+    if _has_strong_auth(cookies) and "passport.vip.com" not in page.url:
+        logger.info("profile 已有登录态，直接做业务探针")
+        browser_meta = await collect_browser_meta(page)
+        probe = await _probe_with_fallback(page, context, cookies, browser_meta)
+        return await _outcome_from_probe(
+            page,
+            context,
+            cookies,
+            probe,
+            "profile 已有登录态",
+        )
+
+    if LOGIN_MODE == "manual":
+        return await _manual_flow(page, context, cookies, "VIP_LOGIN_MODE=manual")
+
+    logger.info("开始账号密码登录（账号：%s）", VIP_ACCOUNT_ID or VIP_USERNAME)
+    await fill_login_form(page)
+    await human_click(page, page.locator("button#J_login_submit").first)
+    logger.info("已提交登录，等待验证码……")
+    await page.wait_for_timeout(1200)
+
+    captcha_type = await detect_captcha_type(page, context)
+
+    form_error = await _form_error_text(page)
+    if form_error:
+        logger.warning("登录表单提示：%s", form_error)
+        if any(keyword in form_error for keyword in ("密码", "账号", "用户名")):
+            return LoginOutcome("bad_credentials", form_error)
+
+    if captcha_type in ("tfs_punish", "tfs_verify", "sms_required"):
+        screenshot(page, "login_risk.png")
+        return LoginOutcome(captcha_type, f"提交后页面提示：{captcha_type}")
+
+    if captcha_type == "slider":
+        try:
+            await handle_slider_captcha(page, context, captcha_images)
+        except LoginRisk as exc:
+            screenshot(page, "login_risk.png")
+            return LoginOutcome(exc.status, exc.message)
+        except CaptchaFailed as exc:
+            screenshot(page, "captcha_failed.png")
+            return LoginOutcome("captcha_failed", str(exc))
+    elif captcha_type == "click":
+        try:
+            await handle_click_captcha(page, context)
+        except LoginRisk as exc:
+            screenshot(page, "login_risk.png")
+            return LoginOutcome(exc.status, exc.message)
+        except CaptchaFailed as exc:
+            screenshot(page, "captcha_failed.png")
+            return LoginOutcome("captcha_failed", str(exc))
+    elif captcha_type == "none":
+        logger.info("未出现验证码（可能免验证登录）")
+    else:
+        logger.warning("未识别出验证码类型，继续等待登录结果……")
+
+    state = await vip_stealth.wait_for_login(page, context)
+    if state in ("tfs_punish", "tfs_verify", "sms_required"):
+        screenshot(page, "login_risk.png")
+        return LoginOutcome(state, f"等待登录时出现风控：{state}")
+    if state == "timeout":
+        if MANUAL_FALLBACK:
+            return await _manual_flow(page, context, cookies, "自动登录超时，转人工")
+        screenshot(page, "login_timeout.png")
+        return LoginOutcome("timeout", "等待登录超时")
+
+    cookies = await context.cookies()
+    if not _has_strong_auth(cookies):
+        if MANUAL_FALLBACK:
+            return await _manual_flow(page, context, cookies, "缺少强登录态，转人工")
+        return LoginOutcome("timeout", "登录后没有拿到强登录态 cookie")
+
+    browser_meta = await collect_browser_meta(page)
+    probe = await _probe_with_fallback(page, context, cookies, browser_meta)
+    return await _outcome_from_probe(page, context, cookies, probe, "自动登录完成")
+
+
+async def login_and_save() -> LoginOutcome:
     if not VIP_USERNAME or not VIP_PASSWORD:
         raise SystemExit(
             "缺少登录账号：请通过环境变量 VIP_USERNAME / VIP_PASSWORD 传入"
             "（由 vip_mongo_spider.py 调用时会自动传入）"
         )
+
+    account = _account_from_env()
     logger.info(
-        "启动登录浏览器%s……",
-        f"（账号：{VIP_ACCOUNT_ID or VIP_USERNAME}）",
+        "启动登录浏览器（账号：%s，profile：%s）……",
+        VIP_ACCOUNT_ID,
+        account_profile_dir(account),
     )
-    async with async_playwright() as playwright:
-        browser = None
-        try:
-            browser, context, page = await create_stealth_page(playwright)
 
-            # 缓存验证码图片响应（滑动方案识别时直接复用，避免二次慢请求）
-            captcha_images = []
+    outcome = LoginOutcome("failure", "登录流程未开始")
+    context = None
+    lock = None
+    playwright = None
+    started_at = time.time()
 
-            async def on_response(resp):
-                if (
-                    "captcha-pc.vip.com" not in resp.url
-                    or "getImage" not in resp.url
-                ):
-                    return
-                try:
-                    body = await resp.body()
-                except Exception:
-                    return
-                if not any(item["url"] == resp.url for item in captcha_images):
-                    captcha_images.append({"url": resp.url, "body": body})
+    try:
+        playwright = await async_playwright().start()
+        context, lock = await launch_account_context(
+            playwright,
+            account,
+            headless=IS_HEADLESS,
+        )
+        page = context.pages[0] if context.pages else await context.new_page()
 
-            page.on("response", on_response)
+        # 缓存验证码图片响应（滑动方案识别时直接复用）
+        captcha_images = []
 
-            await page.goto(LOGIN_URL, wait_until="load", timeout=60000)
-            await fill_login_form(page)
-            await page.locator("button#J_login_submit").click()
-            logger.info("已提交登录，等待验证码……")
-
-            # 自动识别验证码类型并处理
-            captcha_type = await detect_captcha_type(page)
-            if captcha_type == "slider":
-                await handle_slider_captcha(page, captcha_images)
-            elif captcha_type == "click":
-                await handle_click_captcha(page, captcha_images)
-            elif captcha_type == "none":
-                logger.info("未出现验证码（可能免验证登录）")
-            else:
-                logger.warning("未识别出验证码类型，继续等待登录结果……")
-
-            # 等登录成功：离开 passport.vip.com 说明已经跳回业务页
-            await wait_for_login(page)
-
-            # 等登录 cookie 真正写入 context
-            cookies = []
-            for _ in range(20):
-                cookies = await context.cookies()
-                if any(
-                    cookie.get("name") in AUTH_COOKIE_NAMES
-                    for cookie in cookies
-                ):
-                    break
-                await page.wait_for_timeout(500)
-            else:
-                raise RuntimeError("登录后没有拿到登录 cookie，可能登录未完成")
-
-            # 保存 cookies / storage_state
+        async def on_response(resp):
+            if (
+                "captcha-pc.vip.com" not in resp.url
+                or "getImage" not in resp.url
+            ):
+                return
             try:
-                user_agent = await page.evaluate("navigator.userAgent")
+                body = await resp.body()
             except Exception:
-                user_agent = ""
-            try:
-                user_agent_data = await page.evaluate(
-                    """() => {
-                        const data = navigator.userAgentData;
-                        if (!data) return null;
-                        return {
-                            brands: data.brands,
-                            mobile: data.mobile,
-                            platform: data.platform
-                        };
-                    }"""
-                )
-            except Exception:
-                user_agent_data = None
-            try:
-                storage_state = await context.storage_state()
-            except Exception as exc:
-                logger.warning("获取 storage_state 失败：%s", exc)
-                storage_state = None
+                return
+            if not any(item["url"] == resp.url for item in captcha_images):
+                captcha_images.append({"url": resp.url, "body": body})
 
-            save_cookies(
-                cookies,
-                storage_state,
-                user_agent,
-                user_agent_data,
-            )
-            logger.info("登录成功，cookies 数量：%s", len(cookies))
-        except Exception:
-            logger.exception("登录流程失败")
-            raise
-        finally:
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
+        page.on("response", on_response)
+        # 登录入口可能开新标签页：给后续所有页面都挂上验证码图片缓存
+        context.on("page", lambda new_page: new_page.on("response", on_response))
+        outcome = await _run_login_flow(page, context, account, captcha_images)
+    except ProfileLocked as exc:
+        logger.error("profile 被占用：%s", exc)
+        outcome = LoginOutcome("profile_locked", str(exc))
+    except LoginRisk as exc:
+        logger.error("登录被风控：%s", exc.message)
+        outcome = LoginOutcome(exc.status, exc.message)
+    except CaptchaFailed as exc:
+        logger.error("验证码失败：%s", exc)
+        outcome = LoginOutcome("captcha_failed", str(exc))
+    except asyncio.TimeoutError as exc:
+        logger.error("登录超时：%s", exc)
+        outcome = LoginOutcome("timeout", str(exc))
+    except Exception as exc:
+        logger.exception("登录流程失败")
+        outcome = LoginOutcome("failure", f"{type(exc).__name__}: {exc}")
+    finally:
+        if context is not None:
+            try:
+                await context.close()
+            except Exception:
+                pass
+        release_profile_lock(lock)
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
+        write_login_result(
+            VIP_ACCOUNT_ID,
+            {
+                "account_id": VIP_ACCOUNT_ID,
+                "status": outcome.status,
+                "exit_code": STATUS_EXIT_CODES.get(outcome.status, 1),
+                "at": time.time(),
+                "duration_seconds": round(time.time() - started_at, 1),
+                "page_url": outcome.page_url,
+                "probe": outcome.probe,
+                "message": outcome.message,
+                "profile_dir": str(account_profile_dir(account)),
+            },
+        )
+
+    return outcome
 
 
 async def test_stealth():
-    logger.info("打开 bot.sannysoft.com 检查反检测效果……")
-    async with async_playwright() as playwright:
-        browser = None
-        try:
-            browser, context, page = await create_stealth_page(playwright)
-            await page.goto(
-                "https://bot.sannysoft.com/",
-                wait_until="load",
-                timeout=60000,
-            )
-            await page.wait_for_timeout(2000)
-            webdriver = await page.evaluate("navigator.webdriver")
-            user_agent = await page.evaluate("navigator.userAgent")
-            screenshot = SCRIPT_DIR / "stealth_test.png"
-            await page.screenshot(path=str(screenshot), full_page=True)
-            logger.info("navigator.webdriver = %r", webdriver)
-            logger.info("user_agent = %s", user_agent)
-            logger.info("截图已保存：%s", screenshot)
-        finally:
-            if browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
+    """只验证浏览器环境，不访问唯品会、不登录。"""
+    account = {
+        "id": "probe",
+        "profile_dir": str(DATA_DIR / "profiles" / "probe"),
+    }
+    playwright = await async_playwright().start()
+    context = None
+    lock = None
+    try:
+        context, lock = await launch_account_context(playwright, account, headless=IS_HEADLESS)
+        page = context.pages[0] if context.pages else await context.new_page()
+        await page.goto("about:blank")
+        state = await log_stealth_state(page)
+        screenshot_path = SCRIPT_DIR / "stealth_test.png"
+        await page.screenshot(path=str(screenshot_path))
+        logger.info("navigator.webdriver = %r", state.get("webdriver"))
+        logger.info("user_agent = %s", state.get("ua"))
+        logger.info("截图已保存：%s", screenshot_path)
+    finally:
+        if context is not None:
+            await context.close()
+        release_profile_lock(lock)
+        await playwright.stop()
 
 
 if __name__ == "__main__":
     if "--test-stealth" in sys.argv:
         asyncio.run(test_stealth())
     else:
-        asyncio.run(login_and_save())
+        result = asyncio.run(login_and_save())
+        sys.exit(STATUS_EXIT_CODES.get(result.status, 1))

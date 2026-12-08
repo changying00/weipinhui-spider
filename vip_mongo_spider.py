@@ -13,14 +13,18 @@
     cookies 失效或被风控时，本脚本会自动调用 vip_login.py 重新登录。
     三个账号的登录态按 config/vip_accounts.json 分别保存到各自的 cookie_file。
 
-启动与降级：
-    启动时按顺序验证账号能否真正取到数据：现有 cookies -> 不行则自动登录拿新
-    cookies 再验证 -> 还不行换下一个账号；全部失败则停止运行。
-    所有账号都在冷却中时，不会干等，而是逐个强制重新登录取新 cookies 再验证；
-    重新登录后仍被 TFS 风控的账号冷却 1 小时（VIP_TFS_RELOGIN_BLOCK_SECONDS），
-    全部仍不行才进入最长 70 分钟的等待（VIP_ACCOUNT_MAX_WAIT_SECONDS）。
-    运行中被 TFS 风控：自动换下一个账号的 cookies 取数，cookies 过期则自动登录，
-    新 cookies 仍不可用继续换号。默认每 30 分钟轮换账号（VIP_ACCOUNT_ROTATE_SECONDS）。
+启动与风控策略（重要）：
+    账号登录使用每账号独立的持久化 Chrome profile（data/profiles/<账号>），
+    不再每次登录都换一个「新设备」。
+    被 TFS（code 11000 / Forbidden by TFS）风控时默认【硬停】：
+    不换号重放、不强制重登、不自动打码，账号标记为 tfs_punish 等待人工处理。
+    如确需旧的自动恢复行为，设 VIP_TFS_AUTO_RECOVER=1（不建议）。
+    全部账号不可用时默认直接停止并提示更换账号/等解封，
+    不再逐个强制登录（VIP_FORCE_RELOGIN_ON_ALL_BLOCKED=0）。
+    登录结果写入 data/login_results/<账号>.json，按状态区分
+    TFS/短信/验证码/密码错误/超时，不再只凭 exit code 1 猜原因。
+    账号轮换默认关闭（VIP_ACCOUNT_ROTATE_SECONDS=0）；
+    同机多账号同时/快速互切会把账号关联在一起。
 
 断点续爬：
     每抓完一页写入 MongoDB 的 crawl_progress，重新运行默认从断点继续。
@@ -36,6 +40,7 @@
 
 import logging
 import json
+import math
 import os
 import random
 import re
@@ -45,9 +50,18 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import requests
 from pymongo import ASCENDING, MongoClient, UpdateOne
 from pymongo.errors import BulkWriteError, PyMongoError
+
+from vip_http import (
+    HTTPClient,
+    IdentityMissing,
+    build_headers as build_http_headers,
+    classify_tfs,
+    looks_like_risk_http,
+    merge_response_cookies,
+)
+from vip_stealth import account_profile_dir, read_login_result
 
 try:
     import msvcrt
@@ -84,18 +98,28 @@ FALLBACK_COOKIES = {}
 # 运行时会用文件中的新 cookies 覆盖它
 cookies = dict(FALLBACK_COOKIES)
 
-headers = {
-    "accept": "*/*",
-    "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
+# 默认头只作为兜底；真正发请求时由 vip_http.build_headers() 按「当前账号 +
+# 登录浏览器元信息 + 接口域名」生成。这里用 Chrome，不要再用 Edge——
+# 登录浏览器是 Chrome，取数却发 Edge UA 是明显的自相矛盾。
+BASE_HEADERS = {
+    "accept": "application/json, text/plain, */*",
+    "accept-language": "zh-CN,zh;q=0.9",
+    "origin": "https://list.vip.com",
     "referer": "https://list.vip.com/",
-    "sec-ch-ua": '"Chromium";v="158", "Not.A/Brand";v="24", "Microsoft Edge";v="158"',
+    "sec-ch-ua": '"Chromium";v="158", "Google Chrome";v="158", "Not_A Brand";v="24"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"Windows"',
-    "sec-fetch-dest": "script",
-    "sec-fetch-mode": "no-cors",
+    "sec-fetch-dest": "empty",
+    "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-site",
-    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0",
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/158.0.0.0 Safari/537.36"
+    ),
 }
+headers = dict(BASE_HEADERS)
+BROWSER_META = {}
 
 
 # ---------------------------------------------------------------------------
@@ -114,8 +138,10 @@ AUTO_LOGIN = os.getenv("VIP_AUTO_LOGIN", "1").strip().lower() not in (
     "false",
     "no",
 )
+# 默认关闭定时轮换：同机同 IP 下 30 分钟换一个号，是最容易被关联的行为之一。
+# 如确实要多账号，建议 >= 14400 秒，并且每个账号有独立 profile + 独立出口 IP。
 ACCOUNT_ROTATE_SECONDS = int(
-    os.getenv("VIP_ACCOUNT_ROTATE_SECONDS", "1800")
+    os.getenv("VIP_ACCOUNT_ROTATE_SECONDS", "0")
 )
 COOKIE_FILE = Path(
     os.getenv(
@@ -149,9 +175,45 @@ LOGIN_FAILURE_BLOCK_SECONDS = int(
     os.getenv("VIP_LOGIN_FAILURE_BLOCK_SECONDS", "600")
 )
 RISK_BLOCK_SECONDS = int(os.getenv("VIP_RISK_BLOCK_SECONDS", "1800"))
-# 重新登录拿到新 cookies 后仍然被 TFS 风控：账号冷却 1 小时
+# 重新登录拿到新 cookies 后仍然被 TFS 风控：账号冷却 1 小时（旧策略，仅兼容）
 TFS_RELOGIN_BLOCK_SECONDS = int(
     os.getenv("VIP_TFS_RELOGIN_BLOCK_SECONDS", "3600")
+)
+
+# --- 风控策略（默认：TFS 硬停，不再自动重登/跨号重放） ---
+TFS_PUNISH_BLOCK_SECONDS = int(
+    os.getenv("VIP_TFS_PUNISH_BLOCK_SECONDS", "86400")
+)
+AUTO_UNBLOCK_TFS = os.getenv("VIP_AUTO_UNBLOCK_TFS", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+TFS_AUTO_RECOVER = os.getenv("VIP_TFS_AUTO_RECOVER", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
+FORCE_RELOGIN_ON_ALL_BLOCKED = os.getenv(
+    "VIP_FORCE_RELOGIN_ON_ALL_BLOCKED", "0"
+).strip().lower() in ("1", "true", "yes")
+LOGIN_DAILY_LIMIT = max(1, int(os.getenv("VIP_LOGIN_DAILY_LIMIT", "1")))
+LOGIN_GLOBAL_GAP_SECONDS = int(
+    os.getenv("VIP_LOGIN_GLOBAL_GAP_SECONDS", "1800")
+)
+POST_LOGIN_GRACE_SECONDS = int(
+    os.getenv("VIP_POST_LOGIN_GRACE_SECONDS", "45")
+)
+
+# --- 请求层 ---
+HTTP_BACKEND = os.getenv("VIP_HTTP_BACKEND", "curl_cffi").strip().lower()
+IMPERSONATE = os.getenv("VIP_IMPERSONATE", "chrome").strip() or "chrome"
+PROXY_MODE = os.getenv("VIP_PROXY_MODE", "account").strip().lower()
+LOGIN_MODE = os.getenv("VIP_LOGIN_MODE", "auto").strip().lower()
+MANUAL_LOGIN_FALLBACK = os.getenv("VIP_MANUAL_FALLBACK", "0").strip().lower() in (
+    "1",
+    "true",
+    "yes",
 )
 FORCE_REFRESH_COOLDOWN = int(
     os.getenv("VIP_FORCE_REFRESH_COOLDOWN", "600")
@@ -168,8 +230,11 @@ ACCOUNT_RECHECK_ROUNDS = int(os.getenv("VIP_ACCOUNT_RECHECK_ROUNDS", "8"))
 ACCOUNT_MAX_WAIT_SECONDS = int(
     os.getenv("VIP_ACCOUNT_MAX_WAIT_SECONDS", "4200")
 )
-MIN_REQUEST_INTERVAL = float(os.getenv("VIP_MIN_REQUEST_INTERVAL", "2.0"))
-MAX_REQUEST_INTERVAL = float(os.getenv("VIP_MAX_REQUEST_INTERVAL", "4.0"))
+MIN_REQUEST_INTERVAL = float(os.getenv("VIP_MIN_REQUEST_INTERVAL", "5.0"))
+MAX_REQUEST_INTERVAL = float(os.getenv("VIP_MAX_REQUEST_INTERVAL", "15.0"))
+LONG_PAUSE_PROB = float(os.getenv("VIP_LONG_PAUSE_PROB", "0.08"))
+LONG_PAUSE_MIN = float(os.getenv("VIP_LONG_PAUSE_MIN", "25"))
+LONG_PAUSE_MAX = float(os.getenv("VIP_LONG_PAUSE_MAX", "75"))
 RESUME_CRAWL = os.getenv("VIP_RESUME", "1").strip().lower() not in (
     "0",
     "false",
@@ -185,10 +250,9 @@ SEED_PROGRESS_FROM_DB = os.getenv("VIP_SEED_FROM_DB", "1").strip().lower() not i
     "false",
     "no",
 )
+# 强登录态：VipRUID 之类的长期 cookie 不能单独作为「登录有效」依据。
 AUTH_COOKIE_NAMES = {
     "PASSPORT_ACCESS_TOKEN",
-    "VipUID",
-    "VipRUID",
     "VipLID",
 }
 
@@ -205,6 +269,11 @@ TFS_FAILED_ORDER = []
 TFS_STREAK = {}
 LAST_SUCCESS_AT = {}
 SINGLE_INSTANCE_LOCK = None
+HTTP_CLIENT = None
+LOGIN_RESULTS = {}
+PERSIST_COOKIE_COUNTER = 0
+COOKIE_DIRTY = False
+LAST_LOGIN_ATTEMPT_AT = 0.0
 
 CATEGORY_HIERARCHY_ID = "117"
 CATEGORY_ROOT_ID = "30074"
@@ -258,13 +327,20 @@ def beijing_now():
 
 
 def pace_request():
+    """对数正态节奏 + 小概率长停顿，避免「均匀 2-4 秒」的机器节奏。"""
     global LAST_REQUEST_AT
     if MAX_REQUEST_INTERVAL <= 0:
         return
-    target_interval = random.uniform(
-        MIN_REQUEST_INTERVAL,
-        max(MIN_REQUEST_INTERVAL, MAX_REQUEST_INTERVAL),
-    )
+
+    minimum = max(0.1, MIN_REQUEST_INTERVAL)
+    maximum = max(minimum, MAX_REQUEST_INTERVAL)
+    # 中位数 ≈ MIN_REQUEST_INTERVAL，尾部自然拉长
+    target_interval = random.lognormvariate(math.log(minimum), 0.55)
+    target_interval = min(max(target_interval, minimum), maximum)
+    if random.random() < max(0.0, min(1.0, LONG_PAUSE_PROB)):
+        target_interval += random.uniform(LONG_PAUSE_MIN, LONG_PAUSE_MAX)
+        logger.info("请求间隔加入长停顿，本次等待 %.0f 秒", target_interval)
+
     elapsed = time.time() - LAST_REQUEST_AT
     wait_seconds = target_interval - elapsed
     if wait_seconds > 0:
@@ -346,15 +422,47 @@ def has_auth_cookie(cookie_dict):
     return bool(AUTH_COOKIE_NAMES.intersection(cookie_dict))
 
 
-def apply_browser_metadata(payload):
-    """让 requests 的 UA / Client Hints 与登录浏览器保持一致。"""
-    user_agent = payload.get("user_agent")
-    if user_agent:
-        headers["user-agent"] = str(user_agent)
+def reset_headers():
+    headers.clear()
+    headers.update(BASE_HEADERS)
 
+
+def apply_browser_metadata(payload):
+    """记录登录浏览器的 UA / Client Hints / 窗口尺寸，供请求层按账号使用。
+
+    关键点：每次都先 reset，绝不继承上一账号的 UA/Client Hints。
+    """
+    global BROWSER_META
+
+    reset_headers()
+    user_agent = payload.get("user_agent")
     user_agent_data = payload.get("user_agent_data")
-    if isinstance(user_agent_data, dict):
-        brands = user_agent_data.get("brands")
+    browser_meta = payload.get("browser_meta")
+
+    meta = {}
+    if isinstance(browser_meta, dict):
+        meta.update(browser_meta)
+    if user_agent and not meta.get("ua"):
+        meta["ua"] = str(user_agent)
+    if isinstance(user_agent_data, dict) and not meta.get("ua_data"):
+        meta["ua_data"] = user_agent_data
+    BROWSER_META = meta
+
+    account = get_active_account()
+    if account is not None:
+        account["browser_meta"] = dict(meta)
+
+    if not meta.get("ua"):
+        logger.warning(
+            "cookies 中缺少浏览器 UA/browser_meta，请求将使用默认 Chrome 头；"
+            "建议用新版 vip_login.py 重新登录生成"
+        )
+        return
+
+    headers["user-agent"] = str(meta["ua"])
+    ua_data = meta.get("ua_data")
+    if isinstance(ua_data, dict):
+        brands = ua_data.get("brands")
         if isinstance(brands, list):
             parts = []
             for brand in brands:
@@ -368,16 +476,54 @@ def apply_browser_metadata(payload):
             if parts:
                 headers["sec-ch-ua"] = ", ".join(parts)
 
-        platform = user_agent_data.get("platform")
+        platform = ua_data.get("platform")
         if platform:
             headers["sec-ch-ua-platform"] = f'"{platform}"'
 
-        mobile = user_agent_data.get("mobile")
+        mobile = ua_data.get("mobile")
         if mobile is not None:
             headers["sec-ch-ua-mobile"] = "?1" if mobile else "?0"
 
-    if user_agent or user_agent_data:
-        logger.info("已同步登录浏览器的 User-Agent / Client Hints")
+    languages = meta.get("languages")
+    if isinstance(languages, list) and languages:
+        headers["accept-language"] = ",".join(str(item) for item in languages)
+
+    logger.info("已同步登录浏览器的 User-Agent / Client Hints / 窗口尺寸")
+
+
+def current_viewport():
+    """返回与登录浏览器一致的屏幕尺寸（字符串，供接口参数使用）。
+
+    旧代码硬编码的 1707x960 与真实 screen 尺寸一致，说明页面取的是屏幕尺寸；
+    这里优先用 screen，缺失时再退回 inner。
+    """
+    meta = BROWSER_META or {}
+    width = meta.get("screen_width") or meta.get("inner_width") or 1707
+    height = meta.get("screen_height") or meta.get("inner_height") or 960
+    try:
+        return str(int(width)), str(int(height))
+    except (TypeError, ValueError):
+        return "1707", "960"
+
+
+def refresh_http_client():
+    """账号切换后重建 HTTP 会话（curl_cffi/requests + 代理）。"""
+    global HTTP_CLIENT
+    if HTTP_CLIENT is not None:
+        try:
+            HTTP_CLIENT.close()
+        except Exception:
+            pass
+        HTTP_CLIENT = None
+    account = get_active_account()
+    if account is None:
+        return None
+    HTTP_CLIENT = HTTPClient(
+        account,
+        backend=HTTP_BACKEND,
+        impersonate=IMPERSONATE,
+    )
+    return HTTP_CLIENT
 
 
 def load_cookies_from_file(min_saved_at=None):
@@ -405,7 +551,9 @@ def load_cookies_from_file(min_saved_at=None):
 
     cookies.clear()
     cookies.update(new_cookies)
+    reset_headers()
     apply_browser_metadata(payload)
+    refresh_http_client()
     COOKIE_STATE["loaded_at"] = time.time()
     COOKIE_STATE["source"] = str(COOKIE_FILE)
     logger.info("已加载 cookies：%s 个（%s）", len(new_cookies), COOKIE_FILE)
@@ -463,6 +611,12 @@ def load_accounts():
                 "password": password,
                 "cookie_file": item.get("cookie_file")
                 or f"vip_cookies_{account_id}.json",
+                "profile_dir": item.get("profile_dir"),
+                "proxy": item.get("proxy"),
+                "locale": item.get("locale") or "zh-CN",
+                "timezone": item.get("timezone") or "Asia/Shanghai",
+                "accept_language": item.get("accept_language")
+                or "zh-CN,zh;q=0.9",
                 "enabled": bool(item.get("enabled", True)),
             }
         )
@@ -495,10 +649,16 @@ def load_account_state():
         history = entry.get("login_history")
         if not isinstance(history, list):
             history = []
+        raw_attempts = entry.get("login_attempts")
         state_accounts[account["id"]] = {
             "login_history": history[-10:],
             "blocked_until": float(entry.get("blocked_until") or 0),
+            "block_kind": entry.get("block_kind"),
+            "block_reason": entry.get("block_reason"),
             "last_error": entry.get("last_error"),
+            "last_login_result": entry.get("last_login_result"),
+            "login_attempts": raw_attempts if isinstance(raw_attempts, dict) else {},
+            "last_login_at": float(entry.get("last_login_at") or 0),
         }
 
     active = str(data.get("active_account") or "")
@@ -518,6 +678,7 @@ def load_account_state():
     ACCOUNT_STATE = {
         "active_account": active,
         "last_rotated_at": float(data.get("last_rotated_at") or 0),
+        "last_login_attempt_at": float(data.get("last_login_attempt_at") or 0),
         "risk_list": risk_list,
         "accounts": state_accounts,
     }
@@ -538,7 +699,12 @@ def get_account_state(account_id):
         {
             "login_history": [],
             "blocked_until": 0,
+            "block_kind": None,
+            "block_reason": None,
             "last_error": None,
+            "last_login_result": None,
+            "login_attempts": {},
+            "last_login_at": 0,
         },
     )
 
@@ -546,10 +712,13 @@ def get_account_state(account_id):
 def is_account_available(account):
     if not account or not account.get("enabled", True):
         return False
-    if account["id"] in ACCOUNT_STATE.get("risk_list", []):
-        return False
     entry = get_account_state(account["id"])
-    return float(entry.get("blocked_until") or 0) <= time.time()
+    kind = entry.get("block_kind")
+    blocked_until = float(entry.get("blocked_until") or 0)
+    # TFS punish / 人工处理：只有人工清除或显式开启自动解封才恢复
+    if kind in ("tfs_punish", "manual") and not AUTO_UNBLOCK_TFS:
+        return False
+    return blocked_until <= time.time()
 
 
 def get_active_account():
@@ -575,6 +744,8 @@ def set_active_account(account_id, persist=True):
         ACTIVE_ACCOUNT_SINCE = now
         NEXT_ROTATE_CHECK_AT = 0.0
         ACCOUNT_STATE["last_rotated_at"] = now
+        reset_headers()
+        refresh_http_client()
     if persist:
         save_account_state()
     if account_changed or persist:
@@ -661,21 +832,40 @@ def maybe_rotate_account():
 
 
 def clear_expired_account_blocks():
+    """只自动清理普通冷却；TFS punish / 人工处理必须显式清除。"""
     now = time.time()
     risk_list = ACCOUNT_STATE.setdefault("risk_list", [])
     changed = False
     for account in ACCOUNTS:
         entry = get_account_state(account["id"])
         blocked_until = float(entry.get("blocked_until") or 0)
-        if blocked_until and blocked_until <= now:
-            entry["blocked_until"] = 0
-            entry["last_error"] = None
-            if account["id"] in risk_list:
-                risk_list.remove(account["id"])
-            changed = True
+        if not blocked_until or blocked_until > now:
+            continue
+        kind = entry.get("block_kind")
+        if kind in ("tfs_punish", "manual") and not AUTO_UNBLOCK_TFS:
+            # 时间到了也不解除：TFS 惩罚不等于普通冷却
+            continue
+        entry["blocked_until"] = 0
+        entry["block_kind"] = None
+        entry["block_reason"] = None
+        entry["last_error"] = None
+        if account["id"] in risk_list:
+            risk_list.remove(account["id"])
+        changed = True
     if changed:
         save_account_state()
     return changed
+
+
+def all_accounts_risk_blocked():
+    enabled = [item for item in ACCOUNTS if item.get("enabled", True)]
+    if not enabled:
+        return False
+    for account in enabled:
+        entry = get_account_state(account["id"])
+        if entry.get("block_kind") not in ("tfs_punish", "manual"):
+            return False
+    return True
 
 
 def enabled_accounts_from_active():
@@ -691,6 +881,12 @@ def enabled_accounts_from_active():
 
 def wait_for_available_account(reason):
     """等待任意账号冷却结束（最长 ACCOUNT_MAX_WAIT_SECONDS）。"""
+    if all_accounts_risk_blocked():
+        logger.error(
+            "全部账号处于 TFS 风控/人工处理状态，等待没有意义；"
+            "请更换账号/环境，或人工处理后运行 scripts/clear_account_risk.py"
+        )
+        return None
     waited = 0.0
     while waited < ACCOUNT_MAX_WAIT_SECONDS:
         clear_expired_account_blocks()
@@ -727,15 +923,19 @@ def wait_for_available_account(reason):
 
 
 def relogin_all_unavailable(reason):
-    """所有账号都不可用时：逐个强制重新登录取新 cookies，而不是干等。
+    """所有账号都不可用时：默认不做任何强制重登（风控期重登会加深关联）。
 
-    每个账号：
-      1. 强制重新登录（跳过登录冷却）；
-      2. 用新 cookies 真正取一次数据验证；
-      3. 仍被 TFS 风控 -> 该账号冷却 1 小时，换下一个；
-         登录失败/其他验证失败 -> 冷却 LOGIN_FAILURE_BLOCK_SECONDS 后换下一个。
-    任一账号验证通过即返回该账号；全部失败返回 None。
+    旧行为（逐个强制登录）仅在 VIP_FORCE_RELOGIN_ON_ALL_BLOCKED=1 时保留。
     """
+    if not FORCE_RELOGIN_ON_ALL_BLOCKED:
+        logger.error(
+            "所有账号都不可用（%s）；默认停止自动恢复。风控期强制重登/换号"
+            "会被 TFS 视为同一批账号在硬闯。请更换账号或换 IP/设备；"
+            "如只是普通冷却，等待即可。",
+            reason,
+        )
+        return None
+
     for account in enabled_accounts_from_active():
         account_id = account["id"]
         set_active_account(account_id)
@@ -815,7 +1015,13 @@ def account_has_valid_cookies(account):
     return has_auth_cookie(request_cookies)
 
 
-def record_login_result(account_id, success, error=None):
+def record_login_result(
+    account_id,
+    success,
+    error=None,
+    status=None,
+    exit_code=None,
+):
     entry = get_account_state(account_id)
     history = entry.setdefault("login_history", [])
     history.append(
@@ -823,16 +1029,60 @@ def record_login_result(account_id, success, error=None):
             "success": bool(success),
             "at": time.time(),
             "error": error,
+            "status": status,
         }
     )
     entry["login_history"] = history[-10:]
     entry["last_error"] = None if success else error
+    entry["last_login_at"] = time.time()
+    if status is not None:
+        entry["last_login_result"] = {
+            "status": status,
+            "exit_code": exit_code,
+            "at": time.time(),
+        }
     if success:
-        entry["blocked_until"] = 0
-        risk_list = ACCOUNT_STATE.setdefault("risk_list", [])
-        if account_id in risk_list:
-            risk_list.remove(account_id)
+        # 登录成功也不能自动解除 TFS punish：登录成功 ≠ TFS 信任
+        if (
+            entry.get("block_kind") in ("tfs_punish", "manual")
+            and not AUTO_UNBLOCK_TFS
+        ):
+            pass
+        else:
+            entry["blocked_until"] = 0
+            entry["block_kind"] = None
+            entry["block_reason"] = None
+            risk_list = ACCOUNT_STATE.setdefault("risk_list", [])
+            if account_id in risk_list:
+                risk_list.remove(account_id)
     save_account_state()
+
+
+def login_attempts_today(account_id):
+    entry = get_account_state(account_id)
+    attempts = entry.setdefault("login_attempts", {})
+    today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+    return int(attempts.get(today, 0))
+
+
+def record_login_attempt(account_id):
+    global LAST_LOGIN_ATTEMPT_AT
+    entry = get_account_state(account_id)
+    attempts = entry.setdefault("login_attempts", {})
+    today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
+    attempts[today] = int(attempts.get(today, 0)) + 1
+    # 只保留最近 14 天
+    for key in list(attempts):
+        if key < today and len(attempts) > 14:
+            attempts.pop(key, None)
+    LAST_LOGIN_ATTEMPT_AT = time.time()
+    ACCOUNT_STATE["last_login_attempt_at"] = LAST_LOGIN_ATTEMPT_AT
+    save_account_state()
+
+
+def global_login_gap_ok():
+    last = float(ACCOUNT_STATE.get("last_login_attempt_at") or 0)
+    return (time.time() - last) >= LOGIN_GLOBAL_GAP_SECONDS
 
 
 def recent_login_failures(account_id):
@@ -845,24 +1095,69 @@ def should_switch_account(account_id):
     return recent_login_failures(account_id) >= LOGIN_FAILURE_LIMIT
 
 
-def block_account(account_id, seconds, reason):
+BLOCK_PRECEDENCE = {
+    "tfs_punish": 5,
+    "manual": 4,
+    "credentials": 3,
+    "login_failure": 2,
+    "network": 1,
+    "rate_limit": 1,
+}
+
+
+def block_account(account_id, seconds, reason, kind="login_failure"):
+    """标记账号不可用；强类型（TFS/人工）不会被弱类型覆盖或缩短。"""
     entry = get_account_state(account_id)
-    entry["blocked_until"] = time.time() + max(0, seconds)
-    entry["last_error"] = reason
+    now = time.time()
+    new_until = now + max(0, seconds)
+    existing_kind = entry.get("block_kind")
+    if (
+        existing_kind
+        and BLOCK_PRECEDENCE.get(existing_kind, 0)
+        > BLOCK_PRECEDENCE.get(kind, 0)
+    ):
+        entry["blocked_until"] = max(
+            float(entry.get("blocked_until") or 0),
+            new_until,
+        )
+        entry["last_error"] = reason
+        if not entry.get("block_reason"):
+            entry["block_reason"] = reason
+    else:
+        entry["blocked_until"] = new_until
+        entry["block_kind"] = kind
+        entry["block_reason"] = reason
+        entry["last_error"] = reason
     risk_list = ACCOUNT_STATE.setdefault("risk_list", [])
     if account_id not in risk_list:
         risk_list.append(account_id)
     save_account_state()
 
 
-def unblock_account(account_id):
+def unblock_account(account_id, force=False):
     entry = get_account_state(account_id)
+    if (
+        entry.get("block_kind") in ("tfs_punish", "manual")
+        and not force
+        and not AUTO_UNBLOCK_TFS
+    ):
+        logger.warning(
+            "账号 %s 处于 %s 状态，拒绝自动解除；如确认已人工处理，"
+            "运行 scripts/clear_account_risk.py --account %s",
+            account_id,
+            entry.get("block_kind"),
+            account_id,
+        )
+        return False
     entry["blocked_until"] = 0
+    entry["block_kind"] = None
+    entry["block_reason"] = None
     entry["last_error"] = None
     risk_list = ACCOUNT_STATE.setdefault("risk_list", [])
     if account_id in risk_list:
         risk_list.remove(account_id)
     save_account_state()
+    return True
 
 
 def switch_to_next_account(exclude_id, reason):
@@ -892,18 +1187,19 @@ def init_accounts():
     if not is_account_available(account):
         replacement = first_available_account(exclude_id=account["id"])
         if not replacement:
-            # 全部账号在冷却中：先逐个强制重新登录拿新 cookies，而不是干等
+            if all_accounts_risk_blocked():
+                raise RuntimeError(
+                    "全部账号处于 TFS 风控/人工处理状态；默认不自动重登。"
+                    "请更换账号或等解封后运行 scripts/clear_account_risk.py"
+                )
             logger.warning(
-                "启动时全部账号暂不可用，逐个尝试重新登录刷新 cookies……"
+                "启动时全部账号暂不可用，等待冷却恢复（不强制重登）……"
             )
-            replacement = relogin_all_unavailable("启动时全部账号不可用")
-        if not replacement:
-            # 重登后仍全部被风控：等待最早解封的账号（最长 70 分钟）
             replacement = wait_for_available_account(
-                "重新登录后全部账号仍被风控"
+                "启动时全部账号不可用"
             )
         if not replacement:
-            raise RuntimeError("三个账号都不可用，等待后仍没有恢复")
+            raise RuntimeError("账号池没有可用账号，等待后仍没有恢复")
         account = replacement
 
     set_active_account(account["id"])
@@ -923,6 +1219,83 @@ def init_accounts():
     )
 
 
+LOGIN_STATUS_BLOCKS = {
+    "tfs_punish": (TFS_PUNISH_BLOCK_SECONDS, "tfs_punish", "TFS 风控 punish"),
+    "tfs_captcha": (TFS_PUNISH_BLOCK_SECONDS, "tfs_punish", "TFS 验证码风控"),
+    "tfs_verify": (TFS_PUNISH_BLOCK_SECONDS, "tfs_punish", "TFS 身份核验"),
+    "sms_required": (7 * 86400, "manual", "需要短信/人工身份核验"),
+    "needs_manual": (86400, "manual", "需要人工登录"),
+    "bad_credentials": (7 * 86400, "credentials", "账号或密码错误"),
+    "captcha_failed": (6 * 3600, "login_failure", "验证码识别失败"),
+    "timeout": (1800, "network", "登录超时"),
+    "network_error": (1800, "network", "登录网络错误"),
+    "profile_locked": (300, "network", "profile 被占用"),
+    "config_error": (0, "login_failure", "登录配置错误"),
+    "failure": (1800, "login_failure", "登录失败"),
+}
+
+
+def _login_env(account):
+    env = os.environ.copy()
+    account_id = account["id"]
+    env["VIP_USERNAME"] = account["username"]
+    env["VIP_PASSWORD"] = account["password"]
+    env["VIP_ACCOUNT_ID"] = account_id
+    env["VIP_COOKIE_FILE"] = str(COOKIE_FILE)
+    env["VIP_STORAGE_FILE"] = str(
+        COOKIE_FILE.with_name(f"vip_storage_state_{account_id}.json")
+    )
+    env["VIP_PROFILE_DIR"] = str(account_profile_dir(account))
+    proxy = account.get("proxy")
+    env["VIP_ACCOUNT_PROXY"] = (
+        json.dumps(proxy, ensure_ascii=False) if proxy else ""
+    )
+    env["VIP_LOGIN_MODE"] = LOGIN_MODE
+    env["VIP_MANUAL_FALLBACK"] = "1" if MANUAL_LOGIN_FALLBACK else "0"
+    env["VIP_CAPTCHA_MAX_ATTEMPTS"] = os.getenv(
+        "VIP_CAPTCHA_MAX_ATTEMPTS", "1"
+    )
+    env["VIP_WARMUP"] = os.getenv("VIP_WARMUP", "1")
+    env["VIP_DEBUG_CAPTCHA"] = os.getenv("VIP_DEBUG_CAPTCHA", "0")
+    env["VIP_LOCALE"] = account.get("locale") or "zh-CN"
+    env["VIP_TIMEZONE"] = account.get("timezone") or "Asia/Shanghai"
+    env["VIP_ACCEPT_LANGUAGE"] = (
+        account.get("accept_language") or "zh-CN,zh;q=0.9"
+    )
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _kill_process_tree(pid):
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.kill(pid, 9)
+    except Exception as exc:
+        logger.warning("结束登录进程树失败（pid=%s）：%s", pid, exc)
+
+
+def _read_login_outcome(account_id, returncode, started_at):
+    result = read_login_result(account_id) or {}
+    try:
+        result_at = float(result.get("at") or 0)
+    except (TypeError, ValueError):
+        result_at = 0
+    # 结果文件可能是上一次登录留下的：旧的 "ok" 不能当成本次成功
+    if result_at < (started_at - 1.0):
+        result = {}
+    status = str(result.get("status") or "").strip()
+    if not status:
+        status = "ok" if returncode == 0 else "failure"
+        result = {"status": status, "exit_code": returncode}
+    return status, result
+
+
 def login_account(account, reason, force=False):
     if not AUTO_LOGIN:
         logger.error("账号 %s 需要登录，但 AUTO_LOGIN=False", account["id"])
@@ -932,6 +1305,35 @@ def login_account(account, reason, force=False):
         return False
 
     account_id = account["id"]
+    entry = get_account_state(account_id)
+
+    # 风控/人工状态：即使 force=True 也不允许自动重登
+    if entry.get("block_kind") in ("tfs_punish", "manual") and not AUTO_UNBLOCK_TFS:
+        logger.error(
+            "账号 %s 处于 %s（%s），拒绝自动重登；请人工处理后运行 "
+            "scripts/clear_account_risk.py --account %s",
+            account_id,
+            entry.get("block_kind"),
+            entry.get("block_reason"),
+            account_id,
+        )
+        return False
+
+    if login_attempts_today(account_id) >= LOGIN_DAILY_LIMIT:
+        logger.error(
+            "账号 %s 今日登录次数已达上限（%s 次），不再自动登录",
+            account_id,
+            LOGIN_DAILY_LIMIT,
+        )
+        return False
+
+    if not force and not global_login_gap_ok():
+        logger.error(
+            "距离上次任意账号登录不足 %s 秒，暂不连续登录第二个账号",
+            LOGIN_GLOBAL_GAP_SECONDS,
+        )
+        return False
+
     now = time.time()
     last_attempt = LOGIN_ATTEMPTS.get(account_id, 0.0)
     if not force and now - last_attempt < LOGIN_COOLDOWN:
@@ -942,6 +1344,7 @@ def login_account(account, reason, force=False):
         )
         return False
     LOGIN_ATTEMPTS[account_id] = now
+    record_login_attempt(account_id)
 
     set_active_account(account_id)
     login_started_at = now - 1.0
@@ -952,55 +1355,128 @@ def login_account(account, reason, force=False):
         reason,
     )
 
-    login_env = os.environ.copy()
-    login_env["VIP_USERNAME"] = account["username"]
-    login_env["VIP_PASSWORD"] = account["password"]
-    login_env["VIP_ACCOUNT_ID"] = account_id
-    login_env["VIP_COOKIE_FILE"] = str(COOKIE_FILE)
-    login_env["VIP_STORAGE_FILE"] = str(
-        COOKIE_FILE.with_name(
-            f"vip_storage_state_{account_id}.json"
-        )
+    login_env = _login_env(account)
+    log_path = (
+        Path(__file__).resolve().parent
+        / "logs"
+        / f"login_{account_id}_{datetime.now(BEIJING_TZ).strftime('%Y%m%d_%H%M%S')}.log"
     )
+    log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    stdout = ""
+    stderr = ""
+    returncode = None
     try:
-        result = subprocess.run(
+        process = subprocess.Popen(
             [sys.executable, str(LOGIN_SCRIPT)],
             cwd=str(LOGIN_SCRIPT.parent),
             env=login_env,
-            timeout=LOGIN_TIMEOUT,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-    except subprocess.TimeoutExpired:
-        message = f"登录脚本超过 {LOGIN_TIMEOUT} 秒"
-        logger.error("账号 %s %s", account_id, message)
-        record_login_result(account_id, False, message)
-        STATS["login_failures"] += 1
-        return False
+        try:
+            stdout, stderr = process.communicate(timeout=LOGIN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _kill_process_tree(process.pid)
+            stdout, stderr = process.communicate()
+            message = f"登录脚本超过 {LOGIN_TIMEOUT} 秒"
+            logger.error("账号 %s %s", account_id, message)
+            record_login_result(
+                account_id,
+                False,
+                message,
+                status="timeout",
+                exit_code=-1,
+            )
+            block_account(account_id, 1800, message, kind="network")
+            STATS["login_failures"] += 1
+            return False
+        returncode = process.returncode
     except OSError as exc:
         message = f"启动登录脚本失败：{exc}"
         logger.error("账号 %s %s", account_id, message)
-        record_login_result(account_id, False, message)
+        record_login_result(
+            account_id,
+            False,
+            message,
+            status="config_error",
+            exit_code=-1,
+        )
         STATS["login_failures"] += 1
         return False
+    finally:
+        output = (stdout or "") + ("\n--- STDERR ---\n" + stderr if stderr else "")
+        if output.strip():
+            try:
+                log_path.write_text(output, encoding="utf-8")
+                logger.info("登录脚本输出已写入：%s", log_path)
+            except OSError as exc:
+                logger.warning("写入登录日志失败：%s", exc)
+            lines = [line for line in output.strip().splitlines() if line.strip()]
+            for line in lines[-30:]:
+                logger.info("[登录脚本] %s", line)
 
-    if result.returncode != 0:
-        message = f"登录脚本退出码 {result.returncode}"
-        logger.error("账号 %s %s", account_id, message)
-        record_login_result(account_id, False, message)
-        STATS["login_failures"] += 1
-        return False
-    if not load_cookies_from_file(min_saved_at=login_started_at):
-        message = "登录脚本结束但没有生成新 cookies"
-        logger.error("账号 %s %s", account_id, message)
-        record_login_result(account_id, False, message)
-        STATS["login_failures"] += 1
-        return False
+    status, outcome = _read_login_outcome(
+        account_id, returncode, login_started_at
+    )
+    exit_code = outcome.get("exit_code", returncode)
+    message = str(outcome.get("message") or f"登录状态：{status}")
+    logger.warning(
+        "账号 %s 登录结束：status=%s exit=%s message=%s",
+        account_id,
+        status,
+        exit_code,
+        message,
+    )
 
-    record_login_result(account_id, True)
-    STATS["relogins"] += 1
-    logger.info("账号 %s 登录成功，cookies 已刷新", account_id)
-    return True
+    if status == "ok":
+        if not load_cookies_from_file(min_saved_at=login_started_at):
+            message = "登录脚本报告成功，但没有生成可用的新 cookies"
+            logger.error("账号 %s %s", account_id, message)
+            record_login_result(
+                account_id,
+                False,
+                message,
+                status="failure",
+                exit_code=exit_code,
+            )
+            block_account(account_id, 1800, message, kind="login_failure")
+            STATS["login_failures"] += 1
+            return False
+
+        record_login_result(
+            account_id,
+            True,
+            status="ok",
+            exit_code=exit_code,
+        )
+        STATS["relogins"] += 1
+        logger.info("账号 %s 登录成功，cookies 已刷新", account_id)
+        grace = max(0, POST_LOGIN_GRACE_SECONDS)
+        if grace:
+            logger.info("登录成功后先停顿 %s 秒再做业务验证", grace)
+            time.sleep(grace)
+        return True
+
+    seconds, kind, default_reason = LOGIN_STATUS_BLOCKS.get(
+        status,
+        (1800, "login_failure", message),
+    )
+    reason_text = f"{default_reason}：{message}" if message else default_reason
+    if seconds > 0:
+        block_account(account_id, seconds, reason_text, kind=kind)
+    record_login_result(
+        account_id,
+        False,
+        reason_text,
+        status=status,
+        exit_code=exit_code,
+    )
+    STATS["login_failures"] += 1
+    return False
 
 
 def ensure_cookies():
@@ -1015,6 +1491,14 @@ def ensure_cookies():
     if AUTO_LOGIN and login_account(account, "启动时没有可用 cookies"):
         return
 
+    if (
+        get_account_state(account["id"]).get("block_kind") == "tfs_punish"
+        and not TFS_AUTO_RECOVER
+    ):
+        raise AuthExpired(
+            f"账号 {account['id']} 登录阶段被 TFS 风控；默认不换号重试"
+        )
+
     other = switch_to_next_account(account["id"], "当前账号没有可用 cookies")
     if not other and AUTO_LOGIN:
         block_account(
@@ -1028,6 +1512,13 @@ def ensure_cookies():
             return
         if AUTO_LOGIN and login_account(other, "启动时切换到备用账号"):
             return
+        if (
+            get_account_state(other["id"]).get("block_kind") == "tfs_punish"
+            and not TFS_AUTO_RECOVER
+        ):
+            raise AuthExpired(
+                f"账号 {other['id']} 登录阶段被 TFS 风控；默认不继续换号"
+            )
 
     raise AuthExpired("启用账号都没有可用的 cookies，启动失败")
 
@@ -1035,14 +1526,15 @@ def ensure_cookies():
 def startup_ensure_data_access():
     """启动时逐个账号验证“能真正取到数据”，全部失败则停止程序。
 
-    流程：
-      1. 从上次使用的账号开始，按顺序尝试全部启用账号；
+    流程（默认 TFS 硬停）：
+      1. 跳过 tfs_punish/manual 状态的账号；
       2. 有 cookies 就先用现有 cookies 取一次数据：
            - 成功 -> 启动完成
-           - 被 TFS 风控 -> 换下一个账号的 cookies
+           - 被 TFS 风控 -> 标记 tfs_punish 并抛 AuthExpired（不换号重放）
            - cookies 过期/异常 -> 自动登录本账号拿新 cookies 再验证
-      3. 新 cookies 仍然取不到数据 -> 换下一个账号；
+      3. 登录阶段出现 TFS -> 标记并停止；普通失败才继续下一个账号；
       4. 所有账号都不行 -> 抛 AuthExpired，主程序停止运行。
+      只有 VIP_TFS_AUTO_RECOVER=1 才保留旧的换号行为。
     """
     order = enabled_accounts_from_active()
     if not order:
@@ -1050,6 +1542,20 @@ def startup_ensure_data_access():
 
     for account in order:
         account_id = account["id"]
+        entry = get_account_state(account_id)
+        if (
+            entry.get("block_kind") in ("tfs_punish", "manual")
+            and not AUTO_UNBLOCK_TFS
+        ):
+            logger.warning(
+                "账号 %s 处于 %s（%s），跳过启动验证；如需恢复请人工确认解封后"
+                "运行 scripts/clear_account_risk.py --account %s",
+                account_id,
+                entry.get("block_kind"),
+                entry.get("block_reason"),
+                account_id,
+            )
+            continue
         set_active_account(account_id)
         logger.info(
             "启动验证账号 %s（%s）：先用现有 cookies 取一次数据……",
@@ -1065,13 +1571,24 @@ def startup_ensure_data_access():
                 logger.info("账号 %s 现有 cookies 可正常取数，启动完成", account_id)
                 return True
             if status == "tfs":
-                logger.warning(
-                    "账号 %s 现有 cookies 被 TFS 风控，换下一个账号", account_id
-                )
                 block_account(
                     account_id,
-                    RISK_BLOCK_SECONDS,
+                    TFS_PUNISH_BLOCK_SECONDS,
                     "启动验证被 TFS 风控",
+                    kind="tfs_punish",
+                )
+                if not TFS_AUTO_RECOVER:
+                    logger.error(
+                        "账号 %s 现有 cookies 被 TFS 风控；按策略停止启动验证，"
+                        "不再换号重放。请更换账号/环境或等待解封。",
+                        account_id,
+                    )
+                    raise AuthExpired(
+                        f"账号 {account_id} 被 TFS 风控；默认不自动换号重登"
+                    )
+                logger.warning(
+                    "账号 %s 现有 cookies 被 TFS 风控，按 VIP_TFS_AUTO_RECOVER=1 继续下一个账号",
+                    account_id,
                 )
                 continue
             logger.warning(
@@ -1087,12 +1604,21 @@ def startup_ensure_data_access():
             continue
 
         if not login_account(account, "启动验证需要刷新 cookies"):
-            logger.warning("账号 %s 自动登录失败，换下一个账号", account_id)
+            login_kind = get_account_state(account_id).get("block_kind")
+            logger.warning("账号 %s 自动登录失败（%s）", account_id, login_kind)
             block_account(
                 account_id,
                 LOGIN_FAILURE_BLOCK_SECONDS,
                 "启动验证时自动登录失败",
             )
+            if login_kind == "tfs_punish" and not TFS_AUTO_RECOVER:
+                logger.error(
+                    "账号 %s 登录阶段被 TFS 风控；按策略停止，不再切换下一个账号",
+                    account_id,
+                )
+                raise AuthExpired(
+                    f"账号 {account_id} 登录阶段被 TFS 风控；默认不跨号重试"
+                )
             continue
 
         status = verify_data_access()
@@ -1108,12 +1634,20 @@ def startup_ensure_data_access():
             status,
         )
         if status == "tfs":
-            # 重新登录后仍然是风控：这个号冷却 1 小时
             block_account(
                 account_id,
-                TFS_RELOGIN_BLOCK_SECONDS,
-                "重新登录后仍被 TFS 风控，冷却 1 小时",
+                TFS_PUNISH_BLOCK_SECONDS,
+                "重新登录后仍被 TFS 风控",
+                kind="tfs_punish",
             )
+            if not TFS_AUTO_RECOVER:
+                logger.error(
+                    "账号 %s 重新登录后仍被 TFS 风控；按策略停止，不再继续换号。",
+                    account_id,
+                )
+                raise AuthExpired(
+                    f"账号 {account_id} 重新登录后仍被 TFS 风控"
+                )
         else:
             block_account(
                 account_id,
@@ -1289,7 +1823,21 @@ def recover_session(reason, is_tfs=False):
         return False
 
     if is_tfs:
-        return recover_from_tfs(account, reason)
+        if TFS_AUTO_RECOVER:
+            return recover_from_tfs(account, reason)
+        # 默认策略：TFS 是「账号+设备+IP+历史行为」的判定，换号/重登只会加深关联
+        block_account(
+            account["id"],
+            TFS_PUNISH_BLOCK_SECONDS,
+            reason,
+            kind="tfs_punish",
+        )
+        logger.error(
+            "TFS 风控：账号 %s 硬停，本轮不再换号、不再自动重登。"
+            "请等待解封或更换账号/环境。",
+            account["id"],
+        )
+        return False
 
     if not AUTO_LOGIN:
         block_account(account["id"], LOGIN_FAILURE_BLOCK_SECONDS, reason)
@@ -1695,26 +2243,32 @@ def looks_like_auth_failure(response, text, data=None):
 
 
 def current_user_id():
-    return str(
-        cookies.get("VipRUID")
-        or cookies.get("vip_sec_fp_vid")
-        or "684059340"
-    )
+    """只使用当前账号的真实身份；缺失时拒绝请求，不再回退静态值。"""
+    value = cookies.get("VipRUID") or cookies.get("vip_sec_fp_vid")
+    if not value:
+        raise IdentityMissing(
+            "当前账号 cookies 缺少 VipRUID/vip_sec_fp_vid，不能伪造 user_id"
+        )
+    return str(value)
 
 
 def current_mars_cid():
-    return str(
-        cookies.get("mars_cid")
-        or "1796263566266_1a26a49f7df08771e09c876e665ac919"
-    )
+    value = cookies.get("mars_cid")
+    if not value:
+        raise IdentityMissing(
+            "当前账号 cookies 缺少 mars_cid；请用新版 vip_login.py 重新登录"
+        )
+    return str(value)
 
 
 def current_tfs_token():
-    return str(
-        cookies.get("tfs_fp_token")
-        or cookies.get("vip_sec_fp_wtk")
-        or ""
-    )
+    value = cookies.get("tfs_fp_token")
+    if not value:
+        raise IdentityMissing(
+            "当前账号 cookies 缺少 tfs_fp_token；不要用旧 token 或空值顶替，"
+            "请重新登录"
+        )
+    return str(value)
 
 
 def sync_request_params(params):
@@ -1728,9 +2282,7 @@ def sync_request_params(params):
     if "mars_cid" in synced:
         synced["mars_cid"] = current_mars_cid()
     if "tfs_fp_token" in synced:
-        token = current_tfs_token()
-        if token:
-            synced["tfs_fp_token"] = token
+        synced["tfs_fp_token"] = current_tfs_token()
     if "warehouse" in synced and cookies.get("vip_wh"):
         synced["warehouse"] = cookies["vip_wh"]
     if "fdc_area_id" in synced:
@@ -1741,32 +2293,97 @@ def sync_request_params(params):
         synced["province_id"] = cookies["vip_province"]
     if "wap_consumer" in synced and cookies.get("user_class"):
         synced["wap_consumer"] = cookies["user_class"]
+    if "width" in synced or "height" in synced:
+        width, height = current_viewport()
+        if "width" in synced:
+            synced["width"] = width
+        if "height" in synced:
+            synced["height"] = height
     if "_" in synced:
         synced["_"] = str(int(time.time() * 1000))
     return synced
 
 
+def persist_runtime_cookies(force=False):
+    """把运行中轮换的 cookie（tfs_fp_token/tfs_c 等）写回当前账号快照。"""
+    global PERSIST_COOKIE_COUNTER, COOKIE_DIRTY
+    if not cookies:
+        return
+    PERSIST_COOKIE_COUNTER += 1
+    if not force and not COOKIE_DIRTY and PERSIST_COOKIE_COUNTER % 10 != 0:
+        return
+
+    payload = read_cookie_payload() or {"cookies": []}
+    raw_items = payload.get("cookies")
+    items = raw_items if isinstance(raw_items, list) else []
+    by_name = {
+        str(item.get("name")): item
+        for item in items
+        if isinstance(item, dict) and item.get("name")
+    }
+
+    changed = False
+    for name, value in cookies.items():
+        item = by_name.get(name)
+        if item is None:
+            items.append(
+                {
+                    "name": name,
+                    "value": value,
+                    "domain": ".vip.com",
+                    "path": "/",
+                }
+            )
+            changed = True
+        elif item.get("value") != value:
+            item["value"] = value
+            changed = True
+
+    COOKIE_DIRTY = False
+    if changed:
+        payload["cookies"] = items
+        try:
+            write_json_atomic(COOKIE_FILE, payload)
+        except Exception as exc:
+            logger.warning("写回运行 cookie 失败：%s", exc)
+
+
 def _request_json_once(url, params, retries=3):
+    global COOKIE_DIRTY
     last_error = None
+    client = HTTP_CLIENT or refresh_http_client()
+    if client is None:
+        raise AuthFailure("没有可用的 HTTP 客户端（账号池为空）")
+    account = get_active_account() or {}
+    req_headers = build_http_headers(account, url, client.backend)
+
     for attempt in range(1, retries + 1):
         pace_request()
-        req_params = sync_request_params(params)
         try:
-            response = requests.get(
+            req_params = sync_request_params(params)
+        except IdentityMissing as exc:
+            raise AuthFailure(str(exc)) from exc
+
+        try:
+            response = client.get(
                 url,
                 params=req_params,
-                cookies=cookies,
-                headers=headers,
+                cookies=dict(cookies),
+                headers=req_headers,
                 timeout=20,
             )
-        except requests.RequestException as exc:
+        except Exception as exc:
             last_error = exc
             logger.warning("请求失败（%s/%s）：%s", attempt, retries, exc)
             if attempt < retries:
-                time.sleep(random.uniform(1.5, 3.0))
+                time.sleep(random.uniform(3.0, 8.0))
             continue
 
-        text = response.text
+        if merge_response_cookies(cookies, response):
+            COOKIE_DIRTY = True
+        persist_runtime_cookies()
+
+        text = response.text or ""
         if response.status_code == 429:
             retry_after = response.headers.get("Retry-After", "")
             try:
@@ -1782,13 +2399,13 @@ def _request_json_once(url, params, retries=3):
         try:
             data = response.json()
         except ValueError:
-            if looks_like_auth_failure(response, text):
+            if looks_like_auth_failure(response, text) or looks_like_risk_http(
+                response.status_code, text
+            ):
+                risk_status = response.status_code in (403, 412, 920, 921)
                 raise AuthFailure(
-                    "接口返回登录/风控页面",
-                    is_tfs=(
-                        response.status_code == 920
-                        or "forbidden by tfs" in text.lower()
-                    ),
+                    f"接口返回登录/风控页面（HTTP {response.status_code}）",
+                    is_tfs=risk_status or "forbidden by tfs" in text.lower(),
                 )
 
             last_error = ValueError(
@@ -1806,19 +2423,18 @@ def _request_json_once(url, params, retries=3):
             continue
 
         if looks_like_auth_failure(response, text, data):
-            if is_tfs_block(data):
-                reason = "TFS 风控拦截（code 11000）"
+            tfs_kind = classify_tfs(data)
+            risk_status = response.status_code in (403, 412, 920, 921)
+            is_tfs = bool(tfs_kind) or risk_status or looks_like_risk_http(
+                response.status_code, text
+            )
+            if tfs_kind:
+                reason = f"TFS 风控拦截（{tfs_kind}）"
             elif isinstance(data, dict) and data.get("msg"):
                 reason = f"接口提示：{data.get('msg')}"
             else:
-                reason = "接口提示登录失效/被风控"
-            raise AuthFailure(
-                reason,
-                is_tfs=(
-                    response.status_code == 920
-                    or is_tfs_block(data)
-                ),
-            )
+                reason = f"接口提示登录失效/被风控（HTTP {response.status_code}）"
+            raise AuthFailure(reason, is_tfs=is_tfs)
 
         if response.status_code != 200:
             last_error = RuntimeError(
@@ -1860,10 +2476,9 @@ def _request_json_once(url, params, retries=3):
 
 
 def request_json(url, params, retries=3):
-    maybe_rotate_account()
     recoveries = 0
-    enabled_count = sum(1 for item in ACCOUNTS if item.get("enabled", True))
-    max_recoveries = max(1, (enabled_count or len(ACCOUNTS)) + 2) if ACCOUNTS else 3
+    # 普通登录失效最多恢复 1 次；TFS 默认直接硬停，不走换号循环
+    max_recoveries = 1
 
     while True:
         try:
@@ -1876,6 +2491,13 @@ def request_json(url, params, retries=3):
             TFS_FAILED_ORDER.clear()
             return result
         except AuthFailure as exc:
+            if exc.is_tfs and not TFS_AUTO_RECOVER:
+                recover_session(exc.reason, is_tfs=True)
+                raise AuthExpired(
+                    f"TFS 风控：{exc.reason}；按策略停止本轮"
+                    "（不换号、不重登、不自动打码）"
+                ) from exc
+
             if recoveries >= max_recoveries:
                 raise AuthExpired(
                     f"{exc.reason}；已经尝试恢复账号，仍无法继续"
@@ -1913,16 +2535,16 @@ def verify_data_access():
         "mobile_platform": "1",
         "province_id": "104101",
         "api_key": "70f71280d5d547b2a7bb370a529aeea1",
-        "user_id": "684059340",
-        "mars_cid": "1796263566266_1a26a49f7df08771e09c876e665ac919",
+        "user_id": "",
+        "mars_cid": "",
         "wap_consumer": "b",
         "is_default_area": "1",
         "hierarchyId": CATEGORY_HIERARCHY_ID,
         "categoryId": CATEGORY_ROOT_ID,
         "clientFrom": "PC",
         "net": "wifi",
-        "width": "1707",
-        "height": "960",
+        "width": "",
+        "height": "",
         "pcmpWidth": "750",
         "mobile_channel": "nature",
         "functions": "jumper",
@@ -1961,8 +2583,8 @@ def base_rule_params(rule_id):
         "mobile_platform": "1",
         "province_id": "104101",
         "api_key": "70f71280d5d547b2a7bb370a529aeea1",
-        "user_id": "684059340",
-        "mars_cid": "1796263566266_1a26a49f7df08771e09c876e665ac919",
+        "user_id": "",
+        "mars_cid": "",
         "wap_consumer": "b",
         "is_default_area": "1",
         "mtmsRuleId": str(rule_id),
@@ -1974,7 +2596,7 @@ def base_rule_params(rule_id):
         "filterStock": "0",
         "sort": "0",
         "salePlatform": "1",
-        "tfs_fp_token": "cwEAAzVqMTlGQH3wbOLn9BspFJQPoykVa1EXnDDlMypRUMVE60U9is9KjzLvRzgEtTUKQhAH8g_sR_flL88S68ISgiXhqsc",
+        "tfs_fp_token": "",
     }
 
 
@@ -1982,7 +2604,7 @@ def get_goods_count(brand_id, rule_id):
     params = base_rule_params(rule_id)
     params.update(
         {
-            "uid": "684059340",
+            "uid": "",
             "brandStoreSns": str(brand_id),
             "pageOffset": "0",
             "_": str(int(time.time() * 1000)),
@@ -2001,7 +2623,7 @@ def get_id(page_count, brand_id, rule_id):
     params = base_rule_params(rule_id)
     params.update(
         {
-            "uid": "684059340",
+            "uid": "",
             "brandStoreSns": str(brand_id),
             "pageOffset": str(page_count),
             "_": str(int(time.time() * 1000)),
@@ -2035,8 +2657,8 @@ def get_products(id_chunks, category, brand_id, brand_name):
         "mobile_platform": "1",
         "province_id": "104101",
         "api_key": "70f71280d5d547b2a7bb370a529aeea1",
-        "user_id": "684059340",
-        "mars_cid": "1796263566266_1a26a49f7df08771e09c876e665ac919",
+        "user_id": "",
+        "mars_cid": "",
         "wap_consumer": "b",
         "is_default_area": "1",
         "productIds": "",
@@ -2044,7 +2666,7 @@ def get_products(id_chunks, category, brand_id, brand_name):
         "standby_id": "nature",
         "extParams": '{"stdSizeVids":"","preheatTipsVer":"3","couponVer":"v2","exclusivePrice":"1","iconSpec":"2x","ic2label":1,"superHot":1,"bigBrand":"1"}',
         "context": '{"615":"1","872":"1"}',
-        "tfs_fp_token": "cwEAAzVqMTlGQH3wbOLn9BspFJQPoykVa1EXnDDlMypRUMVE60U9is9KjzLvRzgEtTUKQhAH8g_sR_flL88S68ISgiXhqsc",
+        "tfs_fp_token": "",
         "_": str(int(time.time() * 1000)),
     }
 
@@ -2089,8 +2711,8 @@ def get_brand_id_name(category_id):
         "mobile_platform": "1",
         "province_id": "104101",
         "api_key": "70f71280d5d547b2a7bb370a529aeea1",
-        "user_id": "684059340",
-        "mars_cid": "1796263566266_1a26a49f7df08771e09c876e665ac919",
+        "user_id": "",
+        "mars_cid": "",
         "wap_consumer": "b",
         "is_default_area": "1",
         "mtmsRuleId": str(category_id),
@@ -2098,7 +2720,7 @@ def get_brand_id_name(category_id):
         "categoryId": "",
         "brandStoreSns": "",
         "salePlatform": "1",
-        "tfs_fp_token": "cwEAAzVqMa9zs8qj4kYmsw-_O10hyb-LZ3Vpfh3OYxGpf1hm5zNFWiG9eOq6nNR95EOMqaLLDLqFGULqIrSANqI5Eq4zWkw",
+        "tfs_fp_token": "",
         "_": str(int(time.time() * 1000)),
     }
     data = request_json(FILTER_URL, params)
@@ -2187,6 +2809,8 @@ def all_brand_content(category):
     rule_id = category["category_id"]
     category_path = " > ".join(category.get("path") or [category["category_id"]])
     logger.info("正在获取品牌：%s", category_path)
+    # 轮换只在品牌/分类边界做，绝不在分页中途换号
+    maybe_rotate_account()
 
     brands = get_brand_id_name(rule_id)
     logger.info("分类 %s 下找到 %s 个品牌", category_path, len(brands))
@@ -2294,16 +2918,16 @@ def thread_type_data():
         "mobile_platform": "1",
         "province_id": "104101",
         "api_key": "70f71280d5d547b2a7bb370a529aeea1",
-        "user_id": "642075436",
-        "mars_cid": "1796263566266_1a26a49f7df08771e09c876e665ac919",
+        "user_id": "",
+        "mars_cid": "",
         "wap_consumer": "b",
         "is_default_area": "1",
         "hierarchyId": CATEGORY_HIERARCHY_ID,
         "categoryId": CATEGORY_ROOT_ID,
         "clientFrom": "PC",
         "net": "wifi",
-        "width": "1707",
-        "height": "960",
+        "width": "",
+        "height": "",
         "pcmpWidth": "750",
         "mobile_channel": "nature",
         "functions": "jumper",
@@ -2364,6 +2988,7 @@ def thread_products_all_data():
         category_path = " > ".join(category.get("path") or [category["category_id"]])
         logger.info("=" * 70)
         logger.info("[%s/%s] %s", index, len(categories_to_crawl), category_path)
+        maybe_rotate_account()
         try:
             all_brand_content(category)
         except AuthExpired:
@@ -2448,10 +3073,14 @@ def main():
         startup_ensure_data_access()
     except AuthExpired as exc:
         logger.error("没有可用的登录态：%s", exc)
+        if HTTP_CLIENT is not None:
+            HTTP_CLIENT.close()
         client.close()
         raise SystemExit(1)
     except Exception:
         logger.exception("账号池初始化失败")
+        if HTTP_CLIENT is not None:
+            HTTP_CLIENT.close()
         client.close()
         raise SystemExit(1)
 
@@ -2470,6 +3099,8 @@ def main():
         logger.exception("抓取任务失败")
     finally:
         finish_run(run_id, status, error)
+        if HTTP_CLIENT is not None:
+            HTTP_CLIENT.close()
         client.close()
 
     if status != "success":
