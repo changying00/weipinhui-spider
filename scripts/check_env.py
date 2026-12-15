@@ -21,8 +21,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from playwright.async_api import async_playwright  # noqa: E402
-
 from vip_http import HTTPClient  # noqa: E402
 from vip_stealth import (  # noqa: E402
     launch_account_context,
@@ -52,11 +50,10 @@ def load_account(account_id: str) -> dict:
 
 
 async def check_browser(account: dict) -> None:
-    playwright = await async_playwright().start()
     context = None
     lock = None
     try:
-        context, lock = await launch_account_context(playwright, account)
+        context, lock = await launch_account_context(account)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("about:blank")
         state = await log_stealth_state(page)
@@ -66,18 +63,17 @@ async def check_browser(account: dict) -> None:
         if webdriver not in (False, None):
             logger.error(
                 "navigator.webdriver=%r，仍会被识别为自动化；"
-                "请确认使用的是本机 Chrome 且参数未被覆盖",
+                "请确认 CloakBrowser 正常启动且参数未被覆盖",
                 webdriver,
             )
         if state.get("pluginsIsArray"):
             logger.warning("navigator.plugins 是普通数组（不是 PluginArray），这是伪造痕迹")
         if not state.get("chromeObject"):
-            logger.warning("window.chrome 不存在，可能不是真实 Chrome（about:blank 下 runtime 为空是正常的）")
+            logger.warning("window.chrome 不存在，可能未正确启用 CloakBrowser（about:blank 下 runtime 为空是正常的）")
     finally:
         if context is not None:
             await context.close()
         release_profile_lock(lock)
-        await playwright.stop()
 
 
 def check_http(account: dict) -> None:

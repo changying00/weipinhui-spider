@@ -45,12 +45,12 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from PIL import Image
-from playwright.async_api import async_playwright
 
 from chaojiying import Chaojiying_Client
 from vip_login_huadong import slider_verify
 import vip_stealth
 from vip_stealth import (
+    CloakBrowserLicenseError,
     LoginRisk,
     ProfileLocked,
     account_profile_dir,
@@ -261,11 +261,11 @@ def save_cookies(cookies, storage_state, browser_meta, probe=None):
         logger.warning("写入 Redis 失败，本地文件仍然可用：%s", exc)
 
 
-def screenshot(page, name: str) -> None:
+async def screenshot(page, name: str) -> None:
     try:
         SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
         path = SCREENSHOT_DIR / name
-        page.screenshot(path=str(path))
+        await page.screenshot(path=str(path))
         logger.info("截图已保存：%s", path)
     except Exception as exc:
         logger.debug("截图失败：%s", exc)
@@ -843,26 +843,26 @@ async def _run_login_flow(page, context, account, captcha_images=None) -> LoginO
             return LoginOutcome("bad_credentials", form_error)
 
     if captcha_type in ("tfs_punish", "tfs_verify", "sms_required"):
-        screenshot(page, "login_risk.png")
+        await screenshot(page, "login_risk.png")
         return LoginOutcome(captcha_type, f"提交后页面提示：{captcha_type}")
 
     if captcha_type == "slider":
         try:
             await handle_slider_captcha(page, context, captcha_images)
         except LoginRisk as exc:
-            screenshot(page, "login_risk.png")
+            await screenshot(page, "login_risk.png")
             return LoginOutcome(exc.status, exc.message)
         except CaptchaFailed as exc:
-            screenshot(page, "captcha_failed.png")
+            await screenshot(page, "captcha_failed.png")
             return LoginOutcome("captcha_failed", str(exc))
     elif captcha_type == "click":
         try:
             await handle_click_captcha(page, context)
         except LoginRisk as exc:
-            screenshot(page, "login_risk.png")
+            await screenshot(page, "login_risk.png")
             return LoginOutcome(exc.status, exc.message)
         except CaptchaFailed as exc:
-            screenshot(page, "captcha_failed.png")
+            await screenshot(page, "captcha_failed.png")
             return LoginOutcome("captcha_failed", str(exc))
     elif captcha_type == "none":
         logger.info("未出现验证码（可能免验证登录）")
@@ -871,12 +871,12 @@ async def _run_login_flow(page, context, account, captcha_images=None) -> LoginO
 
     state = await vip_stealth.wait_for_login(page, context)
     if state in ("tfs_punish", "tfs_verify", "sms_required"):
-        screenshot(page, "login_risk.png")
+        await screenshot(page, "login_risk.png")
         return LoginOutcome(state, f"等待登录时出现风控：{state}")
     if state == "timeout":
         if MANUAL_FALLBACK:
             return await _manual_flow(page, context, cookies, "自动登录超时，转人工")
-        screenshot(page, "login_timeout.png")
+        await screenshot(page, "login_timeout.png")
         return LoginOutcome("timeout", "等待登录超时")
 
     cookies = await context.cookies()
@@ -907,13 +907,10 @@ async def login_and_save() -> LoginOutcome:
     outcome = LoginOutcome("failure", "登录流程未开始")
     context = None
     lock = None
-    playwright = None
     started_at = time.time()
 
     try:
-        playwright = await async_playwright().start()
         context, lock = await launch_account_context(
-            playwright,
             account,
             headless=IS_HEADLESS,
         )
@@ -939,6 +936,9 @@ async def login_and_save() -> LoginOutcome:
         # 登录入口可能开新标签页：给后续所有页面都挂上验证码图片缓存
         context.on("page", lambda new_page: new_page.on("response", on_response))
         outcome = await _run_login_flow(page, context, account, captcha_images)
+    except CloakBrowserLicenseError as exc:
+        logger.error("CloakBrowser 授权失败：%s", exc)
+        outcome = LoginOutcome("config_error", str(exc))
     except ProfileLocked as exc:
         logger.error("profile 被占用：%s", exc)
         outcome = LoginOutcome("profile_locked", str(exc))
@@ -961,11 +961,6 @@ async def login_and_save() -> LoginOutcome:
             except Exception:
                 pass
         release_profile_lock(lock)
-        if playwright is not None:
-            try:
-                await playwright.stop()
-            except Exception:
-                pass
         write_login_result(
             VIP_ACCOUNT_ID,
             {
@@ -990,11 +985,10 @@ async def test_stealth():
         "id": "probe",
         "profile_dir": str(DATA_DIR / "profiles" / "probe"),
     }
-    playwright = await async_playwright().start()
     context = None
     lock = None
     try:
-        context, lock = await launch_account_context(playwright, account, headless=IS_HEADLESS)
+        context, lock = await launch_account_context(account, headless=IS_HEADLESS)
         page = context.pages[0] if context.pages else await context.new_page()
         await page.goto("about:blank")
         state = await log_stealth_state(page)
@@ -1007,7 +1001,6 @@ async def test_stealth():
         if context is not None:
             await context.close()
         release_profile_lock(lock)
-        await playwright.stop()
 
 
 if __name__ == "__main__":
