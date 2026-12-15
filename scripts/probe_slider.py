@@ -5,10 +5,9 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.async_api import async_playwright
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import vip_login_huadong as m  # noqa: E402
+from vip_stealth import launch_cloak_browser  # noqa: E402
 
 URL = 'https://passport.vip.com/login?src=https%3A%2F%2Fwww.vip.com%2F'
 t0 = time.time()
@@ -23,10 +22,9 @@ def log(*a):
 
 
 async def main():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False)
-        context = await browser.new_context(viewport={'width': 1080, 'height': 1280})
-        page = await context.new_page()
+    browser = await launch_cloak_browser(headless=False)
+    try:
+        page = await browser.new_page()
 
         images = []
 
@@ -104,7 +102,7 @@ async def main():
         await page.mouse.down()
         await page.wait_for_timeout(150)
         for x in m.make_track(distance):
-            await page.mouse.move(start_x + x, start_y)
+            await page.mouse.move(start_x + x, start_y, steps=1)
             await page.wait_for_timeout(random_ms())
         await page.wait_for_timeout(400)
         await page.screenshot(path='data/probe_before_up.png')
@@ -125,6 +123,7 @@ async def main():
         }""")
         log('状态:', state)
         await page.wait_for_timeout(3000)
+    finally:
         await browser.close()
 
 

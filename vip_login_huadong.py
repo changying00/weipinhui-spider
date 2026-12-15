@@ -7,7 +7,8 @@ from pathlib import Path
 import cv2
 import ddddocr
 import numpy as np
-from playwright.async_api import async_playwright
+
+from vip_stealth import launch_cloak_browser
 
 DATA_DIR = Path(__file__).parent / 'data'
 
@@ -19,6 +20,10 @@ async def human_pause(page, low=300, high=800):
 
 async def human_type(locator, text):
     """逐字输入、对数正态节奏（偶尔停顿），代替固定 100ms 的机械输入。"""
+    if hasattr(locator.page, '_original'):
+        await locator.click()
+        await locator.press_sequentially(str(text), human_config={'mistype_chance': 0})
+        return
     await locator.click(delay=random.randint(60, 150))
     for char in str(text):
         await locator.press_sequentially(char, delay=0)
@@ -281,6 +286,7 @@ async def drag_slider(page, handle, target_left: float):
         await page.mouse.move(
             start_x + probe * index / probe_steps,
             start_y + random.uniform(-1.0, 1.0),
+            steps=1,
         )
         await page.wait_for_timeout(random.randint(10, 28))
     await page.wait_for_timeout(random.randint(90, 160))
@@ -308,7 +314,7 @@ async def drag_slider(page, handle, target_left: float):
         for i in range(1, steps + 1):
             t = i / steps
             x = probe + remain * (1 - (1 - t) ** 3)
-            await page.mouse.move(start_x + x, start_y + random.uniform(-1.2, 1.2))
+            await page.mouse.move(start_x + x, start_y + random.uniform(-1.2, 1.2), steps=1)
             await page.wait_for_timeout(random.randint(9, 26))
 
         overshoot = 0.0
@@ -317,11 +323,13 @@ async def drag_slider(page, handle, target_left: float):
             await page.mouse.move(
                 start_x + total + overshoot,
                 start_y + random.uniform(-1.0, 1.0),
+                steps=1,
             )
             await human_pause(page, 70, 180)
             await page.mouse.move(
                 start_x + total,
                 start_y + random.uniform(-1.0, 1.0),
+                steps=1,
             )
             await page.wait_for_timeout(random.randint(40, 110))
 
@@ -396,21 +404,14 @@ async def slider_verify(page, captured=None, max_attempts: int = 1) -> bool:
 
 
 async def main():
-    async with async_playwright() as p:
-        # 测试脚本也用真实 Chrome，不用 bundled Chromium
-        browser = await p.chromium.launch(
-            headless=False,
-            channel='chrome',
-            args=['--disable-blink-features=AutomationControlled'],
-            ignore_default_args=['--enable-automation'],
-        )
-        context = await browser.new_context(
-            no_viewport=True,
-            locale='zh-CN',
-            timezone_id='Asia/Shanghai',
-        )
+    browser = await launch_cloak_browser(
+        headless=False,
+        locale='zh-CN',
+        timezone='Asia/Shanghai',
+    )
+    try:
         # 创建页面
-        page = await context.new_page()
+        page = await browser.new_page()
 
         # 监听验证码图片请求，把响应体缓存下来（服务器很慢，识别时直接复用，不再二次请求）
         captcha_images = []
@@ -436,108 +437,107 @@ async def main():
         page.on('requestfailed', on_request_failed)
 
         # 前往页面
-        try:
-            await page.goto('https://passport.vip.com/login?src=https%3A%2F%2Fwww.vip.com%2F',
-                            wait_until='load')
-            # 点击账号密码登录
-            await page.locator('div.J-tab-nav-item[data-current-item="form"]').click(delay=random.randint(80, 100))
+        await page.goto('https://passport.vip.com/login?src=https%3A%2F%2Fwww.vip.com%2F',
+                        wait_until='load')
+        # 点击账号密码登录
+        await page.locator('div.J-tab-nav-item[data-current-item="form"]').click(delay=random.randint(80, 100))
 
-            # 输入账号信息
-            user_input = page.get_by_placeholder('手机号/用户名/绑定邮箱')
-            pwd_input = page.locator('input#J_login_pwd')
+        # 输入账号信息
+        user_input = page.get_by_placeholder('手机号/用户名/绑定邮箱')
+        pwd_input = page.locator('input#J_login_pwd')
 
-            # 账号密码从环境变量读取（独立测试脚本，默认用假账号触发验证码）
-            await human_type(user_input, os.getenv('VIP_USERNAME', '13800138000'))
-            await human_pause(page)
-            await human_type(pwd_input, os.getenv('VIP_PASSWORD', 'Test123456'))
-            await human_pause(page)
-            # 协议按钮（登录表单的同意协议，默认未勾选）
-            agree = page.locator('#J_login_agree')
-            if not await agree.is_checked():
-                await page.locator('label[for="J_login_agree"]').first.click(delay=random.randint(80, 100))
-            print('协议已勾选:', await agree.is_checked())
-            # 登录按钮
-            login_in = page.locator('button#J_login_submit')
-            await login_in.click(delay=random.randint(80, 100))
-            await page.wait_for_timeout(800)
-            # 表单如果被拦截，会显示提示文字
-            form_tip = await page.evaluate(
-                "() => [...document.querySelectorAll('.J_form_tip')].map(e => e.textContent.trim()).filter(Boolean).join(' | ')")
-            if form_tip:
-                print('表单提示:', form_tip)
+        # 账号密码从环境变量读取（独立测试脚本，默认用假账号触发验证码）
+        await human_type(user_input, os.getenv('VIP_USERNAME', '13800138000'))
+        await human_pause(page)
+        await human_type(pwd_input, os.getenv('VIP_PASSWORD', 'Test123456'))
+        await human_pause(page)
+        # 协议按钮（登录表单的同意协议，默认未勾选）
+        agree = page.locator('#J_login_agree')
+        if not await agree.is_checked():
+            await page.locator('label[for="J_login_agree"]').first.click(delay=random.randint(80, 100))
+        print('协议已勾选:', await agree.is_checked())
+        # 登录按钮
+        login_in = page.locator('button#J_login_submit')
+        await login_in.click(delay=random.randint(80, 100))
+        await page.wait_for_timeout(800)
+        # 表单如果被拦截，会显示提示文字
+        form_tip = await page.evaluate(
+            "() => [...document.querySelectorAll('.J_form_tip')].map(e => e.textContent.trim()).filter(Boolean).join(' | ')")
+        if form_tip:
+            print('表单提示:', form_tip)
 
-            # 等验证码控件出现（点击登录后才动态创建，最长等 120 秒）
-            print('等待验证码控件...')
-            attached = False
-            for i in range(60):
-                if await page.locator('[class*="vipsc_rslider_track"]').count() > 0:
-                    attached = True
-                    break
-                if i and i % 10 == 0:
-                    print(f'  已等待 {i * 2} 秒...')
-                await page.wait_for_timeout(2000)
-            if not attached:
-                print('等待验证码控件超时')
-                await page.screenshot(path=str(DATA_DIR / 'debug_captcha_timeout.png'))
-                info = await page.evaluate("""() => {
-                    const els = [...document.querySelectorAll('[class*="vipsc"]')];
-                    return {
-                        url: location.href,
-                        vipsc_count: els.length,
-                        first: els.slice(0, 10).map(e =>
-                            e.tagName + '.' + e.className),
-                        body_snippet: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300),
-                    };
-                }""")
-                print('页面状态:', info)
-                return
-            print('验证码控件已出现，已捕获图片:', len(captcha_images), '张')
-
-            # 悬停滑块条，展开验证码图片区
-            rect = await page.evaluate("""() => {
-                const t = document.querySelector('[class*="vipsc_rslider_track"]');
-                const r = t && t.getBoundingClientRect();
-                return r ? [r.left, r.top, r.width, r.height] : null;
+        # 等验证码控件出现（点击登录后才动态创建，最长等 120 秒）
+        print('等待验证码控件...')
+        attached = False
+        for i in range(60):
+            if await page.locator('[class*="vipsc_rslider_track"]').count() > 0:
+                attached = True
+                break
+            if i and i % 10 == 0:
+                print(f'  已等待 {i * 2} 秒...')
+            await page.wait_for_timeout(2000)
+        if not attached:
+            print('等待验证码控件超时')
+            await page.screenshot(path=str(DATA_DIR / 'debug_captcha_timeout.png'))
+            info = await page.evaluate("""() => {
+                const els = [...document.querySelectorAll('[class*="vipsc"]')];
+                return {
+                    url: location.href,
+                    vipsc_count: els.length,
+                    first: els.slice(0, 10).map(e =>
+                        e.tagName + '.' + e.className),
+                    body_snippet: (document.body.innerText || '').replace(/\\s+/g, ' ').slice(0, 300),
+                };
             }""")
-            if rect:
-                tx, ty = rect[0] + 40, rect[1] + rect[3] / 2
-                await page.mouse.move(tx - 100, ty - 100, steps=8)
-                await page.mouse.move(tx, ty, steps=8)
-                print('已悬停滑块条，展开图片区')
-            await page.wait_for_timeout(1200)
+            print('页面状态:', info)
+            return
+        print('验证码控件已出现，已捕获图片:', len(captcha_images), '张')
 
-            # 等拼图元素挂载
+        # 悬停滑块条，展开验证码图片区
+        rect = await page.evaluate("""() => {
+            const t = document.querySelector('[class*="vipsc_rslider_track"]');
+            const r = t && t.getBoundingClientRect();
+            return r ? [r.left, r.top, r.width, r.height] : null;
+        }""")
+        if rect:
+            tx, ty = rect[0] + 40, rect[1] + rect[3] / 2
+            await page.mouse.move(tx - 100, ty - 100, steps=8)
+            await page.mouse.move(tx, ty, steps=8)
+            print('已悬停滑块条，展开图片区')
+        await page.wait_for_timeout(1200)
+
+        # 等拼图元素挂载
+        try:
+            await page.wait_for_selector('img[class*="vipsc_rslider_puzzle"]',
+                                         state='attached', timeout=30000)
+            print('拼图元素已挂载')
+        except Exception as e:
+            print('等待拼图元素超时:', type(e).__name__)
+            await page.screenshot(path=str(DATA_DIR / 'debug_captcha_timeout.png'))
+            return
+        await page.wait_for_timeout(500)
+
+        # 识别 + 拖动验证
+        passed = await slider_verify(page, captcha_images)
+        print('滑块验证通过' if passed else '滑块验证未通过')
+
+        if passed:
+            # 验证码通过后，再次点击“登录”按钮提交登录
+            await human_pause(page, 500, 1000)
             try:
-                await page.wait_for_selector('img[class*="vipsc_rslider_puzzle"]',
-                                             state='attached', timeout=30000)
-                print('拼图元素已挂载')
+                await login_in.click(delay=random.randint(80, 100))
+                print('验证码已通过，已再次点击登录，等待登录结果...')
             except Exception as e:
-                print('等待拼图元素超时:', type(e).__name__)
-                await page.screenshot(path=str(DATA_DIR / 'debug_captcha_timeout.png'))
-                return
-            await page.wait_for_timeout(500)
-
-            # 识别 + 拖动验证
-            passed = await slider_verify(page, captcha_images)
-            print('滑块验证通过' if passed else '滑块验证未通过')
-
-            if passed:
-                # 验证码通过后，再次点击“登录”按钮提交登录
-                await human_pause(page, 500, 1000)
-                try:
-                    await login_in.click(delay=random.randint(80, 100))
-                    print('验证码已通过，已再次点击登录，等待登录结果...')
-                except Exception as e:
-                    print('再次点击登录失败（可能已自动提交）:', type(e).__name__)
-                try:
-                    await page.wait_for_url('**/www.vip.com/**', timeout=20000)
-                    print('登录成功，已跳转:', page.url[:100])
-                except Exception:
-                    print('未检测到跳转，当前 URL:', page.url[:100])
-                await page.wait_for_timeout(1500)
-                await page.screenshot(path=str(DATA_DIR / 'login_result.png'))
-        finally:
-            await browser.close()
+                print('再次点击登录失败（可能已自动提交）:', type(e).__name__)
+            try:
+                await page.wait_for_url('**/www.vip.com/**', timeout=20000)
+                print('登录成功，已跳转:', page.url[:100])
+            except Exception:
+                print('未检测到跳转，当前 URL:', page.url[:100])
+            await page.wait_for_timeout(1500)
+            await page.screenshot(path=str(DATA_DIR / 'login_result.png'))
+    finally:
+        await browser.close()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,12 @@ import random
 import time
 from pathlib import Path
 
+from cloakbrowser import (
+    CloakBrowserLicenseError,
+    launch_async as _cloak_launch_async,
+    launch_persistent_context_async as _cloak_launch_persistent_context_async,
+)
+
 logger = logging.getLogger("vip-stealth")
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -195,7 +201,7 @@ def release_profile_lock(handle) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 浏览器启动
+# 浏览器启动（CloakBrowser 驱动）
 # ---------------------------------------------------------------------------
 def _is_headless_default() -> bool:
     return os.getenv("VIP_HEADLESS", "0").strip().lower() in (
@@ -205,10 +211,93 @@ def _is_headless_default() -> bool:
     )
 
 
-async def launch_account_context(playwright, account: dict, headless=None):
-    """启动该账号的持久化 Chrome 上下文。
+def _is_humanize_default() -> bool:
+    return os.getenv("VIP_CLOAK_HUMANIZE", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    )
 
-    返回 ``(context, lock_handle)``。context 关闭后必须 release_profile_lock。
+
+def _human_preset_default() -> str:
+    preset = os.getenv("VIP_CLOAK_HUMAN_PRESET", "careful").strip().lower()
+    return preset if preset in ("default", "careful") else "careful"
+
+
+def _is_geoip_enabled(account: dict | None = None) -> bool:
+    if isinstance(account, dict) and account.get("geoip") is not None:
+        return bool(account.get("geoip"))
+    return os.getenv("VIP_CLOAK_GEOIP", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def cloakbrowser_license_key(account: dict | None = None) -> str | None:
+    """解析 CloakBrowser license key：账号配置 > 环境变量 > ~/.cloakbrowser/license.key。"""
+    if isinstance(account, dict):
+        key = str(account.get("cloakbrowser_license_key") or "").strip()
+        if key:
+            return key
+    env_key = os.getenv("CLOAKBROWSER_LICENSE_KEY", "").strip()
+    return env_key or None
+
+
+def _cloak_extra_args(proxy) -> list[str]:
+    args = [
+        "--no-first-run",
+        "--no-default-browser-check",
+    ]
+    window_size = os.getenv("VIP_WINDOW_SIZE", "").strip()
+    if window_size:
+        args.append(f"--window-size={window_size}")
+    if proxy:
+        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    return args
+
+
+async def launch_cloak_browser(
+    headless: bool | None = None,
+    proxy=None,
+    locale: str | None = "zh-CN",
+    timezone: str | None = "Asia/Shanghai",
+    geoip: bool | None = None,
+    humanize: bool | None = None,
+    human_preset: str | None = None,
+    license_key: str | None = None,
+    args: list[str] | None = None,
+):
+    """通过 CloakBrowser 启动非持久化 stealth 浏览器（适用于探测/测试脚本）。"""
+    if headless is None:
+        headless = _is_headless_default()
+    if humanize is None:
+        humanize = _is_humanize_default()
+    if human_preset is None:
+        human_preset = _human_preset_default()
+    if geoip is None:
+        geoip = _is_geoip_enabled()
+    resolved_key = license_key or cloakbrowser_license_key()
+
+    extra_args = list(args) if args is not None else _cloak_extra_args(proxy)
+    return await _cloak_launch_async(
+        license_key=resolved_key,
+        headless=headless,
+        proxy=proxy,
+        geoip=geoip,
+        locale=locale,
+        timezone=timezone,
+        humanize=humanize,
+        human_preset=human_preset,
+        args=extra_args,
+    )
+
+
+async def launch_account_context(account: dict, headless=None):
+    """使用 CloakBrowser 启动该账号的持久化浏览器上下文。
+
+    返回 ``(context, lock_handle)``。context 关闭后会自动停止内部 Playwright，
+    调用方仍须执行 ``release_profile_lock(lock)``。
     """
     profile_dir = account_profile_dir(account)
     profile_dir.mkdir(parents=True, exist_ok=True)
@@ -217,29 +306,33 @@ async def launch_account_context(playwright, account: dict, headless=None):
     if headless is None:
         headless = _is_headless_default()
 
-    args = [
-        "--disable-blink-features=AutomationControlled",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--window-size=1600,900",
-    ]
-    # 有代理时避免 WebRTC 泄露真实 IP
-    if account_proxy(account):
-        args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    proxy = account_proxy(account)
+    geoip = _is_geoip_enabled(account)
+    humanize = _is_humanize_default()
+    human_preset = _human_preset_default()
+    license_key = cloakbrowser_license_key(account)
+
+    # 开启 geoip 且账号未显式指定 locale/timezone 时，交由 CloakBrowser 按代理出口自动对齐
+    raw_locale = account.get("locale")
+    raw_timezone = account.get("timezone")
+    locale = raw_locale if raw_locale else (None if geoip else "zh-CN")
+    timezone = raw_timezone if raw_timezone else (None if geoip else "Asia/Shanghai")
+
+    args = _cloak_extra_args(proxy)
 
     try:
-        context = await playwright.chromium.launch_persistent_context(
+        context = await _cloak_launch_persistent_context_async(
             user_data_dir=str(profile_dir),
-            channel=os.getenv("VIP_CHROME_CHANNEL", "chrome"),
+            license_key=license_key,
             headless=headless,
-            no_viewport=(not headless),
-            viewport=None if not headless else {"width": 1920, "height": 1080},
-            locale=account.get("locale") or "zh-CN",
-            timezone_id=account.get("timezone") or "Asia/Shanghai",
+            proxy=proxy,
+            geoip=geoip,
+            locale=locale,
+            timezone=timezone,
             color_scheme="light",
-            proxy=account_proxy(account),
+            humanize=humanize,
+            human_preset=human_preset,
             args=args,
-            ignore_default_args=["--enable-automation"],
             accept_downloads=False,
         )
         return context, lock
@@ -288,6 +381,11 @@ async def log_stealth_state(page) -> dict:
 # ---------------------------------------------------------------------------
 # 拟人操作
 # ---------------------------------------------------------------------------
+def _is_cloak_humanized(page) -> bool:
+    """CloakBrowser humanize=True 会在 page 上挂载 _original 原始方法集。"""
+    return hasattr(page, "_original")
+
+
 async def _pause(page, low_ms: int, high_ms: int) -> None:
     await page.wait_for_timeout(random.randint(low_ms, high_ms))
 
@@ -312,6 +410,11 @@ def _bezier(p0, p1, p2, p3, t):
 async def human_move(page, x: float, y: float) -> None:
     """从上一位置沿贝塞尔曲线移动到 (x, y)，带轻微抖动和变速。"""
     key = id(page)
+    # CloakBrowser humanize=True 已接管 page.mouse.move，直接交由其拟人引擎处理，避免双重嵌套轨迹
+    if _is_cloak_humanized(page):
+        await page.mouse.move(x, y)
+        _MOUSE_STATE[key] = (x, y)
+        return
     start = _MOUSE_STATE.get(
         key,
         (
@@ -383,8 +486,9 @@ async def human_type(page, locator, text: str) -> None:
     """逐字符输入，对数正态节奏，偶尔停顿；不模拟错字，避免账号锁定。"""
     await human_click(page, locator)
     await _pause(page, 150, 420)
+    raw_type = page._original.keyboard_type if _is_cloak_humanized(page) else page.keyboard.type
     for char in str(text):
-        await page.keyboard.type(char)
+        await raw_type(char)
         delay = min(0.55, max(0.04, random.lognormvariate(math.log(0.11), 0.45)))
         await asyncio.sleep(delay)
         if random.random() < 0.045:
@@ -398,7 +502,7 @@ async def human_scroll(page, times: int | None = None) -> None:
         await page.mouse.wheel(0, delta)
         await _pause(page, 280, 900)
         if random.random() < 0.25:
-            viewport = page.viewport_size or {"width": 1600, "height": 900}
+            viewport = page.viewport_size or {"width": 1280, "height": 720}
             await human_move(
                 page,
                 random.uniform(80, viewport["width"] - 80),

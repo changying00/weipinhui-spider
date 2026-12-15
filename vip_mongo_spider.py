@@ -1270,6 +1270,10 @@ def _login_env(account):
     env["VIP_ACCEPT_LANGUAGE"] = (
         account.get("accept_language") or "zh-CN,zh;q=0.9"
     )
+    if account.get("geoip") is not None:
+        env["VIP_CLOAK_GEOIP"] = "1" if account.get("geoip") else "0"
+    if account.get("cloakbrowser_license_key"):
+        env["CLOAKBROWSER_LICENSE_KEY"] = str(account["cloakbrowser_license_key"])
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
